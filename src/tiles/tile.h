@@ -125,6 +125,7 @@ public:
 
     VirtualDesktop *desktop() const;
     bool isActive() const;
+    bool isTransient() const;
 
     void setRelativeGeometry(const RectF &geom);
 
@@ -333,6 +334,14 @@ Q_SIGNALS:
     void layoutModified();
 
 protected:
+    enum class Type {
+        Native,
+        Transient,
+    };
+
+    // Transient tiles never use public layout or membership mutation paths.
+    Tile(TileManager *tiling, Tile *parentItem, Type type);
+
     bool pick(const QPointF &point, Tile *&bestTile, qreal &bestScore) const;
 
     void insertChild(int position, Tile *item);
@@ -354,6 +363,9 @@ protected:
     LayoutDirection m_layoutDirection = LayoutDirection::Horizontal;
     QuickTileMode m_quickTileMode = QuickTileFlag::Custom;
     qreal m_padding = 4.0;
+
+private:
+    const Type m_type;
 };
 
 class KWIN_EXPORT RootTile : public Tile
