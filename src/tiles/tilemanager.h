@@ -15,7 +15,11 @@
 
 #include <QJsonValue>
 #include <QObject>
+#include <QPointer>
+#include <QSet>
 #include <qqmlintegration.h>
+
+#include <memory>
 
 class QTimer;
 
@@ -28,7 +32,10 @@ class RootTile;
 class QuickRootTile;
 class VirtualDesktop;
 class Tile;
+class TransientTile;
+class TransientTileController;
 class Window;
+class Workspace;
 
 /**
  * Custom tiling zones management per output.
@@ -57,11 +64,34 @@ public:
 
     Tile *tileForWindow(Window *window, VirtualDesktop *desktop);
     void forgetWindow(Window *window, VirtualDesktop *desktop);
+    // Native lifecycle boundary; not a scripting entry point.
+    void prepareForRemoval();
 
 Q_SIGNALS:
     void rootTileChanged(KWin::Tile *rootTile);
 
 private:
+    friend class TransientTile;
+    friend class TransientTileController;
+    friend class Workspace;
+
+    struct TransientRegistration
+    {
+        QPointer<Tile> root;
+        QPointer<TransientTileController> controller;
+        VirtualDesktop *desktop;
+        quint64 generation;
+        bool destroying = false;
+        bool draining = false;
+    };
+
+    bool canRegisterTransientRoot(VirtualDesktop *desktop) const;
+    std::shared_ptr<TransientRegistration> registerTransientRoot(Tile *root, TransientTileController *controller, quint64 generation);
+    bool unregisterTransientRoot(VirtualDesktop *desktop, Tile *root, TransientTileController *controller, quint64 generation);
+    void closeTransientRegistration();
+    void drainTransientRoots(VirtualDesktop *desktop = nullptr);
+    static void disposeTransientRoot(const std::shared_ptr<TransientRegistration> &registration);
+
     void readSettings(RootTile *rootTile);
     void saveSettings();
     QJsonObject tileToJSon(Tile *parentTile);
@@ -74,6 +104,10 @@ private:
 
     QHash<VirtualDesktop *, RootTile *> m_rootTiles;
     QHash<VirtualDesktop *, QuickRootTile *> m_quickRootTiles;
+    QHash<VirtualDesktop *, std::shared_ptr<TransientRegistration>> m_transientRoots;
+    QHash<Tile *, std::shared_ptr<TransientRegistration>> m_transientLifetime;
+    QSet<VirtualDesktop *> m_drainingDesktops;
+    bool m_transientRegistrationClosed = false;
 
     bool m_tearingDown = false;
 };
