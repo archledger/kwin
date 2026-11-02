@@ -339,8 +339,9 @@ protected:
         Transient,
     };
 
-    // Transient tiles never use public layout or membership mutation paths.
+    // Transient admission/layout stays private; membership release delegates to its owner.
     Tile(TileManager *tiling, Tile *parentItem, Type type);
+    virtual bool releaseTransientWindow(Window *window);
 
     bool pick(const QPointF &point, Tile *&bestTile, qreal &bestScore) const;
 
