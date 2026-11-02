@@ -42,9 +42,15 @@ QDebug operator<<(QDebug debug, const Tile *tile)
 }
 
 Tile::Tile(TileManager *tiling, Tile *parent)
+    : Tile(tiling, parent, Type::Native)
+{
+}
+
+Tile::Tile(TileManager *tiling, Tile *parent, Type type)
     : QObject(parent)
     , m_parentTile(parent)
     , m_tiling(tiling)
+    , m_type(type)
 {
     QJSEngine::setObjectOwnership(this, QJSEngine::CppOwnership);
 
@@ -66,9 +72,14 @@ bool Tile::isActive() const
     return m_desktop == VirtualDesktopManager::self()->currentDesktop(m_tiling->output());
 }
 
+bool Tile::isTransient() const
+{
+    return m_type == Type::Transient;
+}
+
 bool Tile::supportsResizeGravity(Gravity gravity)
 {
-    if (!m_parentTile) {
+    if (isTransient() || !m_parentTile) {
         return false;
     }
 
@@ -167,6 +178,9 @@ Gravity Tile::resolveResizeGravity(Gravity gravity)
 
 void Tile::setRelativeGeometry(const RectF &geom)
 {
+    if (isTransient()) {
+        return;
+    }
     if (m_relativeGeometry == geom) {
         return;
     }
@@ -268,7 +282,7 @@ bool Tile::canBeRemovedOnEmpty() const
 bool Tile::canBeRemoved() const
 {
     // The root tile can *never* be removed
-    return m_parentTile;
+    return !isTransient() && m_parentTile;
 }
 
 qreal Tile::padding() const
@@ -279,6 +293,9 @@ qreal Tile::padding() const
 
 void Tile::setPadding(qreal padding)
 {
+    if (isTransient()) {
+        return;
+    }
     if (m_padding == padding) {
         return;
     }
@@ -306,6 +323,9 @@ QuickTileMode Tile::quickTileMode() const
 
 void Tile::setQuickTileMode(QuickTileMode mode)
 {
+    if (isTransient()) {
+        return;
+    }
     m_quickTileMode = mode;
 }
 
@@ -385,7 +405,7 @@ void Tile::resizeBy(qreal delta, Qt::Edge edge)
 
 void Tile::resizeBy(const QPointF &deltaInPixels, Qt::Edges edges)
 {
-    if (!m_parentTile) {
+    if (isTransient() || !m_parentTile) {
         return;
     }
 
@@ -535,7 +555,7 @@ void Tile::resizeBy(const QPointF &deltaInPixels, Qt::Edges edges)
 
 void Tile::resizeByFraction(const QPointF &delta, Qt::Edges edges)
 {
-    if (!m_parentTile) {
+    if (isTransient() || !m_parentTile) {
         return;
     }
 
@@ -565,7 +585,7 @@ void Tile::resizeVerticalFraction(qreal height)
 
 void Tile::arrange()
 {
-    if (quickTileMode() != QuickTileFlag::Custom) {
+    if (isTransient() || quickTileMode() != QuickTileFlag::Custom) {
         return;
     }
 
@@ -664,6 +684,9 @@ void Tile::arrange()
 
 bool Tile::manage(Window *window)
 {
+    if (isTransient()) {
+        return false;
+    }
     if (!window->isResizable() || window->isAppletPopup()) {
         return false;
     }
@@ -714,6 +737,9 @@ bool Tile::manage(Window *window)
 
 bool Tile::unmanage(Window *window)
 {
+    if (isTransient()) {
+        return false;
+    }
     if (!remove(window)) {
         return false;
     }
@@ -731,6 +757,9 @@ bool Tile::unmanage(Window *window)
 
 void Tile::forget(Window *window)
 {
+    if (isTransient()) {
+        return;
+    }
     if (remove(window)) {
         window->forgetTile(this);
 
@@ -767,6 +796,9 @@ QList<KWin::Window *> Tile::windows() const
 
 Tile *Tile::createChildAt(int position)
 {
+    if (isTransient()) {
+        return nullptr;
+    }
     Tile *child = new Tile(m_tiling, this);
     connect(child, &Tile::layoutModified, this, &Tile::layoutModified);
     insertChild(position, child);
@@ -775,6 +807,9 @@ Tile *Tile::createChildAt(int position)
 
 Tile *Tile::createChildAt(const RectF &relativeGeometry, LayoutDirection direction, int position)
 {
+    if (isTransient()) {
+        return nullptr;
+    }
     Tile *child = new Tile(m_tiling, this);
     connect(child, &Tile::layoutModified, this, &Tile::layoutModified);
 
@@ -819,7 +854,7 @@ void Tile::removeChild(Tile *child)
 
 void Tile::remove()
 {
-    if (!m_parentTile) {
+    if (isTransient() || !m_parentTile) {
         return;
     }
 
@@ -879,6 +914,9 @@ void Tile::remove()
 
 QList<Tile *> Tile::split(LayoutDirection newDirection, SplitOption option)
 {
+    if (isTransient()) {
+        return {};
+    }
     Q_ASSERT(m_children.isEmpty());
 
     QList<Tile *> splitTiles;
@@ -1007,7 +1045,7 @@ void Tile::upgradeLayout(LayoutDirection dir)
 
 void Tile::setLayoutDirection(LayoutDirection dir)
 {
-    if (m_layoutDirection == dir) {
+    if (isTransient() || m_layoutDirection == dir) {
         return;
     }
 
@@ -1170,6 +1208,9 @@ QSizeF Tile::coverage() const
 
 void Tile::setCoverage(const QSizeF &size)
 {
+    if (isTransient()) {
+        return;
+    }
     m_coverage = size;
 }
 
