@@ -37,6 +37,7 @@
 #endif
 
 class QMouseEvent;
+class TestXdgShellWindow;
 
 namespace KDecoration3
 {
@@ -1745,6 +1746,9 @@ Q_SIGNALS:
     void excludeFromCaptureChanged();
     void decorationPolicyChanged();
     void executableNameChanged();
+
+private:
+    friend class ::TestXdgShellWindow;
 
 protected:
     Window();
