@@ -825,18 +825,25 @@ std::shared_ptr<OutputMode> OutputConfigurationStore::chooseMode(BackendOutput *
     const auto nativeSizeIt = std::ranges::max_element(preferredOnly, findBiggestFastest);
     const std::shared_ptr<OutputMode> nativeSize = nativeSizeIt == preferredOnly.end() ? nullptr : *nativeSizeIt;
 
+    // Filtering the backing list invalidates its iterators, including a saved end.
     // match progressive vs. interlaced with the preferred mode,
     // since interlaced might not actually work
     const bool interlace = nativeSize
         && nativeSize->modeline().cvt()
         && (nativeSize->modeline().cvt()->flags & DRM_MODE_FLAG_INTERLACE);
-    erase_if(notPotentiallyBroken, [&](const auto &mode) {
+    auto matchingScanType = notPotentiallyBroken;
+    erase_if(matchingScanType, [&](const auto &mode) {
         const auto modeCvt = mode->modeline().cvt();
         if (!modeCvt) {
             return false;
         }
         return interlace != bool(modeCvt->flags & DRM_MODE_FLAG_INTERLACE);
     });
+    // a display with only interlaced modes and no preferred one must not
+    // end up with an empty candidate list
+    if (!matchingScanType.empty()) {
+        notPotentiallyBroken = std::move(matchingScanType);
+    }
 
     auto is32by9 = [](const auto &mode) {
         const double aspectRatio = mode->size().width() / double(mode->size().height());
