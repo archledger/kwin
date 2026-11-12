@@ -18,6 +18,7 @@
 #include "tiles/tilemanager.h"
 #include "virtualdesktops.h"
 #include "window.h"
+#include "tiles/transientplacementwriter.h"
 #include "workspace.h"
 #if KWIN_BUILD_ACTIVITIES
 #include "activities.h"
@@ -492,6 +493,15 @@ KWin::TileManager *WorkspaceWrapper::tilingForScreen(LogicalOutput *output) cons
     qCWarning(KWIN_CORE) << "workspace.tilingForScreen() is deprecated: use workspace.rootTile() instead";
 
     return workspace()->tileManager(output);
+}
+
+TransientPlacementWriter *WorkspaceWrapper::placementWriter() const
+{
+    auto writer = workspace()->placementWriter();
+    if (writer) {
+        QJSEngine::setObjectOwnership(writer, QJSEngine::CppOwnership);
+    }
+    return writer;
 }
 
 Tile *WorkspaceWrapper::rootTile(LogicalOutput *output, VirtualDesktop *desktop) const
