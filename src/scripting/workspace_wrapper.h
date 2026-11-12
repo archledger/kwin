@@ -26,6 +26,7 @@ namespace KWin
 
 // forward declarations
 class Tile;
+class TransientPlacementWriter;
 class Window;
 class LogicalOutput;
 class VirtualDesktop;
@@ -398,6 +399,15 @@ public:
      * \qmlmethod LogicalOutput Workspace::screenAt(point pos)
      */
     Q_INVOKABLE KWin::LogicalOutput *screenAt(const QPointF &pos) const;
+
+    /**
+     * \qmlmethod TransientPlacementWriter Workspace::placementWriter()
+     * The session's placement writer (docs/NATIVE-TILING-CONTRACT.md): the compositor-owned
+     * writer the paired provider registers against. The provider is a QObject; the token is
+     * opaque text to QML. No QML acknowledgment setter exists — the writer validates every
+     * submission natively.
+     */
+    Q_INVOKABLE KWin::TransientPlacementWriter *placementWriter() const;
 
     /*!
      * \qmlmethod Tile Workspace::rootTile(LogicalOutput output, VirtualDesktop desktop)
