@@ -22,6 +22,17 @@
 
 class QTimer;
 
+// The transient tiling's types, declared in a namespace block of the fork's own: a line of
+// ours among upstream's declarations below is a merge conflict with every edit beside it.
+namespace KWin
+{
+
+class TransientTile;
+class TransientTileController;
+class Workspace;
+
+}
+
 namespace KWin
 {
 
@@ -31,10 +42,7 @@ class RootTile;
 class QuickRootTile;
 class VirtualDesktop;
 class Tile;
-class TransientTile;
-class TransientTileController;
 class Window;
-class Workspace;
 
 /**
  * Custom tiling zones management per output.
