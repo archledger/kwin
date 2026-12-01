@@ -120,10 +120,9 @@ void OffscreenQuickViewTest::initTestCase()
     }
     config->sync();
     kwinApp()->setConfig(config);
-    qputenv("KWIN_COMPOSE", QByteArrayLiteral("O2"));
     kwinApp()->start();
     Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
-    QVERIFY(QuickSceneEffect::supported());
+    QVERIFY(Compositor::self()->isActive());
 }
 
 void OffscreenQuickViewTest::cleanup()
