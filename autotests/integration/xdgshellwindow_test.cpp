@@ -15140,7 +15140,7 @@ void TestXdgShellWindow::testConfigureContentHandoff()
         }
         entered = true;
         if (scenario == 1 || scenario == 2) {
-            Q_EMIT xdg->XdgSurfaceWindow::m_shellSurface->configureAcknowledged(
+            Q_EMIT xdg->XdgSurfaceWindow::m_xdgSurface->configureAcknowledged(
                 scenario == 1 ? successor : std::numeric_limits<quint32>::max());
         }
         Q_EMIT window->surface()->committed();
@@ -15687,7 +15687,7 @@ void TestXdgShellWindow::testConfigureDiscardReentry()
             // must already be consumed, and its tail must not clear a later pending ACK.
             Q_EMIT window->surface()->committed();
             nested = true;
-            Q_EMIT xdg->XdgSurfaceWindow::m_shellSurface->configureAcknowledged(successor);
+            Q_EMIT xdg->XdgSurfaceWindow::m_xdgSurface->configureAcknowledged(successor);
         }
     });
     shell->xdgSurface()->ack_configure(selected);
@@ -15796,11 +15796,11 @@ void TestXdgShellWindow::testConfigureSerialMatching()
     // ordinary window (preferredSpontaneousGravity). Pin the top-left anchor, as 6.7 had, so the position
     // isolates the matcher: only a selected configure moves the frame, to that configure's bounds.
     xdg->m_spontaneousGravity = Gravity::BottomRight;
-    QSignalSpy acknowledged(xdg->XdgSurfaceWindow::m_shellSurface, &XdgSurfaceInterface::configureAcknowledged);
+    QSignalSpy acknowledged(xdg->XdgSurfaceWindow::m_xdgSurface, &XdgSurfaceInterface::configureAcknowledged);
     const auto objectId = wl_proxy_get_id(reinterpret_cast<wl_proxy *>(shell->xdgSurface()->object()));
     wl_resource *resource = wl_client_get_object(window->surface()->client()->client(), objectId);
     QVERIFY(resource);
-    QCOMPARE(XdgSurfaceInterface::get(resource), xdg->XdgSurfaceWindow::m_shellSurface);
+    QCOMPARE(XdgSurfaceInterface::get(resource), xdg->XdgSurfaceWindow::m_xdgSurface);
     std::array<quint32, 3> serials;
     std::array<RectF, 3> bounds;
     quint32 hole = 0;
