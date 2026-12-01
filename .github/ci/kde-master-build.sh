@@ -4,8 +4,9 @@
 # Run in Containerfile.kde-master as root: build each KDE master dependency of kde-master-deps.txt from
 # its pinned commit, as Fedora's own package of the same name builds it, and install it over Fedora's.
 #   kde-master-build.sh DEPS PACKAGES_TSV
-# DEPS: one "REPOSITORY COMMIT" per line (REPOSITORY under https://invent.kde.org/plasma/, the Fedora
-# source package of the same name; COMMIT the full commit id); empty lines and # comments are skipped.
+# DEPS: one "REPOSITORY COMMIT" per line (REPOSITORY under KDE Invent, with plasma-wayland-protocols
+# as the only current exception to the usual plasma/ namespace; the Fedora source package of the same
+# name; COMMIT the full commit id); empty lines and # comments are skipped.
 # Each built dependency is added to PACKAGES_TSV as "kde-master:REPOSITORY<TAB>COMMIT".
 set -euo pipefail
 deps_file=${1:?the dependency list} packages=${2:?the package list}
@@ -25,8 +26,13 @@ done <<<"$deps"
 work=/tmp/kde-master
 while read -r repo commit; do
     src=$work/$repo bld=$work/$repo-build
+    if [ "$repo" = plasma-wayland-protocols ]; then
+        repository_url="https://invent.kde.org/libraries/$repo.git"
+    else
+        repository_url="https://invent.kde.org/plasma/$repo.git"
+    fi
     git init -q "$src"
-    git -C "$src" fetch -q --depth 1 "https://invent.kde.org/plasma/$repo.git" "$commit"
+    git -C "$src" fetch -q --depth 1 "$repository_url" "$commit"
     git -C "$src" checkout -q --detach FETCH_HEAD
     [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$repo: fetched another commit" >&2; exit 1; }
     version=$(sed -n 's/^set(PROJECT_VERSION "\([^"]*\)").*/\1/p' "$src/CMakeLists.txt" | head -n 1)
