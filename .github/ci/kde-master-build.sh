@@ -35,8 +35,12 @@ while read -r repo commit; do
     git -C "$src" fetch -q --depth 1 "$repository_url" "$commit"
     git -C "$src" checkout -q --detach FETCH_HEAD
     [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$repo: fetched another commit" >&2; exit 1; }
-    version=$(sed -n 's/^set(PROJECT_VERSION "\([^"]*\)").*/\1/p' "$src/CMakeLists.txt" | head -n 1)
-    [ -n "$version" ] || { echo "$repo: no PROJECT_VERSION in CMakeLists.txt" >&2; exit 1; }
+    if [ "$repo" = plasma-wayland-protocols ]; then
+        version=$(sed -n 's/^project(PlasmaWaylandProtocols VERSION \([0-9.]*\)).*/\1/p' "$src/CMakeLists.txt" | head -n 1)
+    else
+        version=$(sed -n 's/^set(PROJECT_VERSION "\([^"]*\)").*/\1/p' "$src/CMakeLists.txt" | head -n 1)
+    fi
+    [ -n "$version" ] || { echo "$repo: no project version in CMakeLists.txt" >&2; exit 1; }
     # The package identity Fedora's linker specs (redhat-package-notes) read, as rpmbuild sets it.
     RPM_ARCH=$(rpm --eval '%{_arch}') RPM_PACKAGE_NAME=$repo RPM_PACKAGE_VERSION=$version \
         RPM_PACKAGE_RELEASE=0.git${commit:0:10}$(rpm --eval '%{?dist}') \
