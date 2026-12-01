@@ -6109,7 +6109,7 @@ void Window::doSetHiddenByShowDesktop()
 {
 }
 
-RectF Window::moveToArea(const RectF &geometry, const RectF &oldArea, const RectF &newArea)
+RectF Window::moveToArea(const RectF &geometry, const RectF &oldArea, const RectF &newArea) const
 {
     RectF ret = geometry;
     // move the window to have the same relative position to the center of the screen
