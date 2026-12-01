@@ -123,7 +123,7 @@ void OffscreenQuickViewTest::initTestCase()
     qputenv("KWIN_COMPOSE", QByteArrayLiteral("O2"));
     kwinApp()->start();
     Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
-    QCOMPARE(Compositor::self()->backend()->compositingType(), KWin::OpenGLCompositing);
+    QVERIFY(QuickSceneEffect::supported());
 }
 
 void OffscreenQuickViewTest::cleanup()
