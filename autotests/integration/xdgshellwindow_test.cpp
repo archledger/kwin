@@ -12387,9 +12387,9 @@ void TestXdgShellWindow::testTransientTileAxisExhaustion_data()
     // A tile no longer than the borders leaves no client of one or more.
     QTest::newRow("client-grid-tile-below-borders") << true << 40.0 << 0.0 << 50.0 << 4.0 / 3.0 << 1.0 << false << 0.0;
     QTest::newRow("legacy-tile-below-borders") << false << 40.0 << 0.0 << 50.25 << 4.0 / 3.0 << 1.0 << false << 0.0;
-    // The 175% column under a title bar of 50: the largest whole client's image, 841 on the
-    // output's pixels is 841.14, 891.14, the best fit and within the slack (the device-pixel
-    // descent reaches the same fit here).
+    // The 175% column under a title bar of 50: the largest whole client is 841, which is 1472
+    // device pixels, 841.14 on the output's pixels, so the frame is 891.14: the best fit, within
+    // the slack (the device-pixel descent reaches the same fit here).
     const auto edge = largestClientImage(892, 0, 50, 1.75);
     QVERIFY(edge.has_value());
     QTest::newRow("client-grid-175-title-50") << true << 892.0 << 0.0 << 50.0 << 1.75 << 1.0 << true << *edge;
@@ -13313,7 +13313,7 @@ void TestXdgShellWindow::testOffGridRestoreContextFinalState_data()
     // restore; 4: the same tile, then the window is sent to an output at 100%.
     QTest::newRow("5a-on-taken-at-100-title50.25") << 0 << 50.25 << 0.0 << int(Consumption::RestoreStarted);
     QTest::newRow("5a-off-taken-at-100-title50") << 0 << 50.0 << 0.0 << int(Consumption::NoStart);
-    // Every client height under 50 is 50.25 plus a whole number of device pixels and a third,
+    // Every frame height under 50 is 50.25 plus a whole number of device pixels minus a third,
     // so a frame taken under 50.25 is not reachable under 50; under 51 and 50.75 (one device
     // pixel more than 50.25 and 50) the frame is reached by a client one pixel shorter.
     QTest::newRow("5b-50.25-to-50-not-reproducible") << 1 << 50.25 << 50.0 << int(Consumption::NoStart);
