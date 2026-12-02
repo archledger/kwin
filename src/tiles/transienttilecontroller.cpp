@@ -302,7 +302,7 @@ private:
     quint64 m_generation;
 };
 
-static QString placementKey(Window *window)
+QString TransientTileController::placementKey(Window *window)
 {
     QString key = window->desktopFileName();
     if (key.isEmpty()) {

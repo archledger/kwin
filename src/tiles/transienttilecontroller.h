@@ -55,6 +55,10 @@ public:
     Tile *rootTile() const;
     Tile *tile() const;
 
+    // The key a window's placement record is filed under, which admission requires: its desktop
+    // file's basename minus .desktop, else its resource class, lowercased.
+    static QString placementKey(Window *window);
+
 Q_SIGNALS:
     void treeChanged();
 
