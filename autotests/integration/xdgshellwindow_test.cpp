@@ -14,6 +14,7 @@
 #include "core/output.h"
 #include "core/outputbackend.h"
 #include "core/outputconfiguration.h"
+#include "core/pixelgrid.h"
 #include "decorations/decorationbridge.h"
 #include "decorations/settings.h"
 #include "effect/effecthandler.h"
@@ -418,6 +419,9 @@ private Q_SLOTS:
     void testTransientTileFrameOnGridCharacterization();
     void testXdgResizeOnGridCharacterization_data();
     void testXdgResizeOnGridCharacterization();
+    void testXdgResizeOffGridClientFirst_data();
+    void testXdgResizeOffGridClientFirst();
+    void testXdgResizeOffGridNormalPaths();
     void testTransientTilingFacadeProviderKeepsRecording_data();
     void testTransientTilingFacadeProviderKeepsRecording();
     void testControllerProviderRecordDuringApplication();
@@ -12365,6 +12369,114 @@ void TestXdgShellWindow::testXdgResizeOnGridCharacterization()
         QVERIFY(configure.isEmpty());
     }
     QCOMPARE(configured, expected);
+}
+
+void TestXdgShellWindow::testXdgResizeOffGridClientFirst_data()
+{
+    QTest::addColumn<int>("clientHeight");
+    QTest::addColumn<QSizeF>("request");
+    QTest::addColumn<QSize>("expected");
+    // A title bar of 50 at 133% is 66.67 device pixels, off the output's pixel grid. A committed
+    // frame is the client on the grid plus the border, so the request is rounded the same way:
+    // the client first, not the frame. Each comment gives the frame-first configure it replaced
+    // (none: no configure).
+    QTest::addRow("half-up") << 300 << QSizeF(420, 350.5) << QSize(420, 301); // none
+    QTest::addRow("quarter-up") << 300 << QSizeF(420, 351.25) << QSize(420, 302); // 420x301
+    QTest::addRow("on-legacy-agree") << 300 << QSizeF(420, 351) << QSize(420, 301); // 420x301
+    QTest::addRow("committed-302") << 302 << QSizeF(420, 352.25) << QSize(); // 420x303
+}
+
+void TestXdgShellWindow::testXdgResizeOffGridClientFirst()
+{
+    QFETCH(int, clientHeight);
+    QFETCH(QSizeF, request);
+    QFETCH(QSize, expected);
+    OnGridClient client;
+    QVERIFY(showOnGridClient(client, 4.0 / 3.0, QMarginsF(0, 50, 0, 0)));
+    auto toplevel = static_cast<XdgToplevelWindow *>(client.window);
+    QSignalSpy surfaceConfigure(client.shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy configure(client.shell.get(), &Test::XdgToplevel::configureRequested);
+    if (clientHeight != 300) {
+        // Both roundings ask for this client height from its own frame.
+        client.window->moveResize(RectF(client.window->pos(), QSizeF(420, clientHeight + 50)));
+        QVERIFY(surfaceConfigure.wait());
+        QCOMPARE(configure.last().at(0).value<QSize>(), QSize(420, clientHeight));
+        client.shell->xdgSurface()->ack_configure(surfaceConfigure.last().at(0).toUInt());
+        Test::render(client.surface.get(), QSize(420, clientHeight), Qt::blue);
+        // The client's size on the output's pixels: 302 is 402.67 device pixels, so 302.25.
+        QTRY_COMPARE(client.window->clientSize(), snapToPixels(QSizeF(420, clientHeight), 4.0 / 3.0));
+        surfaceConfigure.clear();
+        configure.clear();
+    }
+    QVERIFY(!toplevel->hasPendingNativeGeometry());
+    client.window->moveResize(RectF(client.window->pos(), request));
+    QSize configured;
+    if (expected.isValid()) {
+        QVERIFY(configure.wait());
+        configured = configure.last().at(0).value<QSize>();
+    } else if (configure.wait(100)) {
+        configured = configure.last().at(0).value<QSize>();
+    }
+    QCOMPARE(configured, expected);
+}
+
+void TestXdgShellWindow::testXdgResizeOffGridNormalPaths()
+{
+    // Maximize, restore and quick tile at 133% under a title bar of 50, off the output's pixel
+    // grid: the configure is the requested client rounded to the pixels client first, the frame
+    // the client commits at that size is the requested one, and it needs no further configure.
+    const qreal scale = 4.0 / 3.0;
+    const QMarginsF borders(0, 50, 0, 0);
+    OnGridClient client;
+    QVERIFY(showOnGridClient(client, scale, borders));
+    Window *window = client.window;
+    // The test decoration sets its own borders when the window's state changes; keep the title
+    // bar of 50 throughout, as a decoration that does not adjust its borders would.
+    QObject context;
+    auto decoration = window->nextDecoration();
+    connect(decoration, &KDecoration3::Decoration::nextStateChanged, &context, [decoration, borders](auto state) {
+        if (state->borders() != borders) {
+            state->setBorders(borders);
+            Q_EMIT decoration->nextStateChanged(state);
+        }
+    });
+    QSignalSpy surfaceConfigure(client.shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy configure(client.shell.get(), &Test::XdgToplevel::configureRequested);
+    const auto commitClientFirst = [&]() {
+        QVERIFY(!surfaceConfigure.isEmpty() || surfaceConfigure.wait());
+        QCOMPARE(window->nextDecoration()->nextState()->borders(), borders);
+        const RectF t = window->moveResizeGeometry();
+        const QSize size(qRound(snapToPixels(t.width(), scale)), qRound(snapToPixels(t.height() - 50, scale)));
+        QCOMPARE(configure.last().at(0).value<QSize>(), size);
+        client.shell->xdgSurface()->ack_configure(surfaceConfigure.last().at(0).toUInt());
+        surfaceConfigure.clear();
+        configure.clear();
+        Test::render(client.surface.get(), size, Qt::blue);
+        QTRY_COMPARE(window->clientSize(), snapToPixels(QSizeF(size), scale));
+        QVERIFY2(exactFrame(window->frameGeometry(), window->moveResizeGeometry()), frameText(window->frameGeometry()).constData());
+        QVERIFY(!configure.wait(100));
+    };
+
+    window->maximize(MaximizeFull);
+    commitClientFirst();
+    if (QTest::currentTestFailed()) {
+        return;
+    }
+    QCOMPARE(window->maximizeMode(), MaximizeFull);
+
+    window->maximize(MaximizeRestore);
+    commitClientFirst();
+    if (QTest::currentTestFailed()) {
+        return;
+    }
+    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+
+    window->setQuickTileModeAtCurrentPosition(QuickTileFlag::Left);
+    commitClientFirst();
+    if (QTest::currentTestFailed()) {
+        return;
+    }
+    QCOMPARE(window->quickTileMode(), QuickTileMode(QuickTileFlag::Left));
 }
 
 void TestXdgShellWindow::testTransientTilingFacadeProviderKeepsRecording_data()

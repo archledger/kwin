@@ -82,6 +82,24 @@ static bool samePixels(const RectF &left, const RectF &right, qreal scale)
     return samePixels(left.x(), right.x(), scale) && samePixels(left.y(), right.y(), scale) && samePixels(left.size(), right.size(), scale);
 }
 
+// Whether an axis's decoration borders add up to whole pixels of the output. A committed frame
+// is the client on the output's pixels plus the borders. Where the borders are whole pixels,
+// rounding the requested frame and then removing them gives the same client; where they are
+// not (a title bar of 50 at 133% is 66.67 pixels), the two orders differ, and only rounding the
+// client first asks for the frame the window commits.
+static bool bordersOnPixelGrid(qreal leading, qreal trailing, qreal scale)
+{
+    const qreal borders = leading + trailing;
+    return samePixels(snapToPixels(borders, scale), borders, scale);
+}
+
+// The client length on the output's pixels that a frame length asks for, rounded client first.
+// Same operand order as QSizeF::shrunkBy.
+static qreal clientFirstDeviceLength(qreal frame, qreal leading, qreal trailing, qreal scale)
+{
+    return snapToPixels(frame - leading - trailing, scale);
+}
+
 XdgSurfaceWindow::XdgSurfaceWindow(XdgSurfaceInterface *shellSurface)
     : WaylandWindow(shellSurface->surface())
     , m_shellSurface(shellSurface)
@@ -294,6 +312,21 @@ void XdgSurfaceWindow::dispatchAssignmentGeometryRequest(const RectF &rect, Move
     dispatchMoveResize(rect, mode, &request);
 }
 
+QSizeF XdgSurfaceWindow::requestedDeviceClientSize(const QSizeF &frameSize, qreal scale) const
+{
+    QSizeF client = nextFrameSizeToClientSize(snapToPixels(frameSize, scale));
+    if (const auto decoration = nextDecoration()) {
+        const QMarginsF borders = decoration->nextState()->borders();
+        if (!bordersOnPixelGrid(borders.left(), borders.right(), scale)) {
+            client.setWidth(clientFirstDeviceLength(frameSize.width(), borders.left(), borders.right(), scale));
+        }
+        if (!bordersOnPixelGrid(borders.top(), borders.bottom(), scale)) {
+            client.setHeight(clientFirstDeviceLength(frameSize.height(), borders.top(), borders.bottom(), scale));
+        }
+    }
+    return client;
+}
+
 void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode, AssignmentGeometryRequest *guarded)
 {
     const auto generation = geometryRequestGeneration();
@@ -321,10 +354,10 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
 
     if (mode != MoveResizeMode::Move) {
         // xdg-shell doesn't support fractional sizes, so the requested
-        // and current client sizes have to be rounded to integers
-        const QSizeF requestedFrameSize = snapToPixels(rect.size(), nextTargetScale());
-        const QSizeF requestedClientSize = nextFrameSizeToClientSize(requestedFrameSize);
-        const QSizeF roundedRequestedClientSize = surface()->snappedSize(requestedClientSize);
+        // and current client sizes have to be rounded to integers. The requested client is
+        // rounded per axis as sendRoleConfigure rounds it: frame first where the borders are
+        // whole pixels, client first where they are not.
+        const QSizeF roundedRequestedClientSize = surface()->snappedSize(requestedDeviceClientSize(rect.size(), nextTargetScale()));
 
         const QSizeF roundedClientSize = surface()->snappedSize(clientSize());
         geometryResizeSubmitted(generation);
@@ -830,16 +863,26 @@ XdgSurfaceConfigure *XdgToplevelWindow::sendRoleConfigure()
     surface()->setPreferredColorDescription(preferredColorDescription());
 
     QSizeF framePadding(0, 0);
+    QMarginsF borders;
     if (m_nextDecoration) {
-        const auto borders = m_nextDecorationState->borders();
+        borders = m_nextDecorationState->borders();
         framePadding.setWidth(borders.left() + borders.right());
         framePadding.setHeight(borders.top() + borders.bottom());
     }
 
-    QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), nextTargetScale());
+    const qreal scale = nextTargetScale();
+    QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), scale);
     if (!nextClientSize.isEmpty()) {
-        nextClientSize.setWidth(std::max(1.0, nextClientSize.width() - framePadding.width()));
-        nextClientSize.setHeight(std::max(1.0, nextClientSize.height() - framePadding.height()));
+        // The same per-axis rule as dispatchMoveResize: frame first where the borders are whole
+        // pixels, client first where they are not.
+        const qreal width = bordersOnPixelGrid(borders.left(), borders.right(), scale)
+            ? nextClientSize.width() - framePadding.width()
+            : clientFirstDeviceLength(moveResizeGeometry().width(), borders.left(), borders.right(), scale);
+        const qreal height = bordersOnPixelGrid(borders.top(), borders.bottom(), scale)
+            ? nextClientSize.height() - framePadding.height()
+            : clientFirstDeviceLength(moveResizeGeometry().height(), borders.top(), borders.bottom(), scale);
+        nextClientSize.setWidth(std::max(1.0, width));
+        nextClientSize.setHeight(std::max(1.0, height));
     }
 
     if (nextClientSize.isEmpty()) {

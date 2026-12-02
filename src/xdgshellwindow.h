@@ -121,6 +121,11 @@ protected:
     std::shared_ptr<const XdgSurfaceContent> m_pendingContentState;
     RectF m_windowGeometry;
 
+    // The client size on the output's pixels that a resize to the frame size asks for, before
+    // the client's own rounding: per axis, frame first where the next decoration's borders are
+    // whole pixels at the scale, and client first where they are not.
+    QSizeF requestedDeviceClientSize(const QSizeF &frameSize, qreal scale) const;
+
 private:
     friend class ::TestXdgShellWindow;
 
