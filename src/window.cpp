@@ -5591,6 +5591,7 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
         if (normalized.outcome == AssignmentStepOutcome::AppliedCurrent && assignmentResultIsCurrent(normalized)
             && transientRestoreOperationIsCurrent(generation, sequence)) {
             m_transientOwnership->restoreAttempt->stage = TransientRestoreStage::Dispatching;
+            m_transientOwnership->restoreAttempt->settledConfigure = settledConfigureStamp();
             request = requestMoveResizeGuarded(target, MoveResizeMode::MoveResize, *normalized.checkpoint, normalized.owned);
         } else {
             request.result = std::move(normalized);
@@ -5611,16 +5612,20 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
     if (request.dispatch == AssignmentRequestDispatch::Published && m_transientOwnership
         && m_transientOwnership->generation == generation && m_transientOwnership->restoreAttempt
         && m_transientOwnership->restoreAttempt->sequence == sequence) {
-        // A configure-less restoration (its target's snapped client size matches the current
-        // buffer, a position-only move) publishes the geometry synchronously: no configure
-        // carries the restoration origin, so no acknowledged commit can ever complete it. The
-        // client's next plain commit settles the landed frame and is that shape's boundary.
+        // A position-only restoration (its target's snapped client size matches the current
+        // buffer) publishes the geometry synchronously. The client's next plain commit settles
+        // the landed frame unless it applied another configure since dispatch; the restoration's
+        // own configure, sent for the tile release's state change, completes it in that case.
         m_transientOwnership->restoreAttempt->publishedWithoutConfigure = true;
     }
     if (m_transientOwnership && m_transientOwnership->generation == generation && m_transientOwnership->restoreAttempt
         && m_transientOwnership->restoreAttempt->sequence == sequence) {
         // Current after the check above, which ran with the provider still deciding.
         m_transientOwnership->restoreAttempt->requestReturned = true;
+        if (m_transientOwnership->restoreAttempt->publishedWithoutConfigure) {
+            const auto &settled = m_transientOwnership->restoreAttempt->settledConfigure;
+            scheduleTransientRestoreConfigure(settled && settled == settledConfigureStamp());
+        }
     }
     return request;
 }
@@ -5651,7 +5656,7 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
     // committed configure completes it. The origin's generation, ownership and sequence must all
     // be current; a cancelled or superseded attempt, or an older configure's late
     // acknowledgement, never finalizes anything. ACK alone, equal geometry or elapsed time are
-    // not the boundary (docs/NT03-RESTORATION-SPEC.md, "Completion boundary").
+    // not the boundary (plasma-fusion docs/NT03-RESTORATION-SPEC.md, "Completion boundary").
     if (isDeleted() || !m_transientOwnership || !m_transientOwnership->restoreAttempt) {
         return false;
     }
@@ -5659,16 +5664,20 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
         || !origin.geometryGeneration || origin.geometryGeneration != m_geometryRequestGeneration
         || origin != m_geometryRequestOrigin
         || !transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)) {
-        // The configure-less shape's boundary: a published restoration has no configure to
-        // acknowledge, so the client's next commit - whatever it acknowledges or carries -
-        // settles its landed frame; the currency checks above carry all the safety.
+        // A published restoration's boundary is also a plain commit of the settled content it was
+        // published over. Published over content still being applied, or once the client applies
+        // any other configure (even an older one with a current origin), only the restoration's
+        // own configure can complete it.
+        const auto &settled = m_transientOwnership->restoreAttempt->settledConfigure;
         if (!m_transientOwnership->restoreAttempt->publishedWithoutConfigure
             || m_transientOwnership->restoreAttempt->stage != TransientRestoreStage::Returned
+            || !settled || settled != settledConfigureStamp()
             || !transientRestoreRequestIsCurrent(m_transientOwnership->generation, m_transientOwnership->restoreAttempt->sequence)) {
             return false;
         }
     }
-    const auto generation = origin.ownershipGeneration;
+    // The live ownership, verified current by either check above; earlier content can carry another.
+    const auto generation = m_transientOwnership->generation;
     // The currency predicate already guarantees a live writer holding the restoring reservation.
     if (const auto writer = m_transientOwnership->writer) {
         if (writer->completeRestore(internalId(), QString::number(generation)) != TransientPlacementWriter::Result::Accepted) {
@@ -5689,6 +5698,15 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
     m_transientOwnership.reset();
     Q_EMIT transientRestorationCompleted(QRectF(restored));
     return true;
+}
+
+std::optional<quint64> Window::settledConfigureStamp() const
+{
+    return 0;
+}
+
+void Window::scheduleTransientRestoreConfigure(bool plainCommitCanComplete)
+{
 }
 
 bool Window::revokeTransientOwnership(quint64 generation, AssignmentStepResult *guarded)
