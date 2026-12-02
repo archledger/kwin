@@ -421,6 +421,7 @@ private Q_SLOTS:
     void testTransientTileAxisPathsAgree();
     void testTransientTileAxisExhaustion_data();
     void testTransientTileAxisExhaustion();
+    void testTransientTileFrameOffGridDispatch();
     void testTransientTileFrameExhaustion();
     void testXdgResizeOnGridCharacterization_data();
     void testXdgResizeOnGridCharacterization();
@@ -12382,13 +12383,13 @@ void TestXdgShellWindow::testTransientTileAxisExhaustion_data()
     // A tile no longer than the borders leaves no client of one or more.
     QTest::newRow("client-grid-tile-below-borders") << true << 40.0 << 0.0 << 50.0 << 4.0 / 3.0 << 1.0 << false << 0.0;
     QTest::newRow("legacy-tile-below-borders") << false << 40.0 << 0.0 << 50.25 << 4.0 / 3.0 << 1.0 << false << 0.0;
-    // The former edge of the device-pixel descent: the largest whole client's image, 841 on
-    // the output's pixels is 841.14 under a title bar of 50, where the descent fell 3.75 device
-    // pixels short of the tile.
+    // The 175% column under a title bar of 50: the largest whole client's image, 841 on the
+    // output's pixels is 841.14, 891.14, the best fit and within the slack (the device-pixel
+    // descent reaches the same fit here).
     const auto edge = largestClientImage(892, 0, 50, 1.75);
     QVERIFY(edge.has_value());
     QTest::newRow("client-grid-175-title-50") << true << 892.0 << 0.0 << 50.0 << 1.75 << 1.0 << true << *edge;
-    // A tile off the whole logical pixels (the facade's tiles are on them), 709.104 wide and
+    // A tile off the whole logical pixels (the fixture's tiles are on them), 709.104 wide and
     // 945.47 device pixels, under sides of a sixth at 133% (a third together, off the grid): a
     // client of 709, 708.75 on the pixels, fits with its borders. The device-pixel descent asks
     // for 708 from the tile's 945 device pixels; the client grid's steps reach 709.
@@ -12422,6 +12423,45 @@ void TestXdgShellWindow::testTransientTileAxisExhaustion()
     if (fits) {
         QVERIFY2(*fit == expected, QByteArray::number(*fit, 'g', 17).constData());
     }
+}
+
+void TestXdgShellWindow::testTransientTileFrameOffGridDispatch()
+{
+    // A mixed window at 133%: sides of a sixth (a third together, 0.44 device pixels, off the
+    // grid) under a title bar of 50.25 (67 device pixels, on it), in a tile 709.104 wide, off
+    // the whole logical pixels as the edge tile of an output whose logical size is not whole
+    // can be. The width is the client grid's: a client of 709 is 708.75 on the output's pixels,
+    // 709.083 with the sides, inside the tile. The device-pixel descent asks for 708 from the
+    // tile's 945 device pixels (945.47), 708.333 with the sides: within the slack, not the best
+    // fit. The height is the descent's, as for a window on the grid (row 11: 891).
+    const qreal scale = 4.0 / 3.0;
+    const QMarginsF borders(1.0 / 6.0, 50.25, 1.0 / 6.0, 0);
+    OnGridClient client;
+    QVERIFY(showOnGridClient(client, scale, borders));
+    Window *window = client.window;
+    QCOMPARE(window->nextDecoration()->nextState()->borders(), borders);
+    const qreal clientScale = window->surface()->serverScale() * window->surface()->compositorToClientScale();
+    QCOMPARE(clientScale, 1.0);
+    const RectF tile(QPointF(4, 4), QSizeF(709.104, 892));
+    const qreal clientGridWidth = snapToPixels(709.0, scale) + borders.left() + borders.right();
+    const qreal legacyWidth = snapToPixels(708.0, scale) + borders.left() + borders.right();
+
+    // The two descents on the width, called directly.
+    const auto byClientGrid = XdgToplevelWindow::fitClientGridTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+    const auto byLegacy = XdgToplevelWindow::fitLegacyTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+    QVERIFY(byClientGrid.has_value());
+    QVERIFY(byLegacy.has_value());
+    QVERIFY2(*byClientGrid == clientGridWidth, QByteArray::number(*byClientGrid, 'g', 17).constData());
+    QVERIFY2(*byLegacy == legacyWidth, QByteArray::number(*byLegacy, 'g', 17).constData());
+
+    // The window's fit takes the client grid on the off-grid width and the descent on the
+    // on-grid height, and the frame passes the request's round trip.
+    const QRectF managed(window->transientTileFrame(tile));
+    const QRectF expected(RectF(tile.topLeft(), QSizeF(clientGridWidth, 891)));
+    QVERIFY2(exactFrame(managed, expected), (frameText(managed) + " for " + frameText(expected)).constData());
+    QVERIFY(managed.width() != QRectF(RectF(tile.topLeft(), QSizeF(legacyWidth, 891))).width());
+    QVERIFY(window->isTransientTileTargetFeasible(RectF(managed)));
+    QVERIFY(window->isTransientTileFrame(RectF(managed), tile));
 }
 
 void TestXdgShellWindow::testXdgResizeOnGridCharacterization_data()
@@ -12721,8 +12761,9 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders_data()
     }
     // Pinned fits: each axis of the managed frame is the largest whole client's image inside the
     // tile, and an axis whose borders are on the grid is also the device-pixel descent's. Title
-    // bars of 50 and 31 at other scales (off the grid except 50 at 150%, 75 device pixels),
-    // the 175% column under 50 being the former 3.75-device-pixel edge of that descent.
+    // bars of 50 and 31 at other scales (off the grid except 50 at 150%, 75 device pixels). On
+    // these whole-pixel tiles the device-pixel descent reaches the same fits; the 175% column
+    // under 50 is pinned at its best fit, within the slack.
     const QRectF column(0, 0, 0.5, 1);
     for (const auto &[scaleName, scale] : std::array<std::pair<const char *, qreal>, 4>{{{"125", 1.25}, {"150", 1.5}, {"175", 1.75}, {"225", 2.25}}}) {
         for (qreal titleBar : {50.0, 31.0}) {

@@ -1099,12 +1099,15 @@ RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
         return tile;
     }
     // Under borders off the output's pixel grid on an axis (a title bar of 50 at 133% is 66.67
-    // device pixels) a request rounds the client first (requestedDeviceClientSize), and the
-    // device-pixel descent below can step over the largest client that fits: at 175% under 50 it
-    // falls 3.75 device pixels short, the whole of isTransientTileFrame's slack. Such an axis
-    // steps down the client's own grid instead; an axis on the grid keeps that descent, one axis
-    // at a time. An axis without a fit leaves the tile as it is, which is refused. A window on
-    // the grid on both axes takes the descent below, unchanged.
+    // device pixels) a request rounds the client first (requestedDeviceClientSize). The
+    // device-pixel descent below starts from the tile's rounded length and rounds the client
+    // from the frame, so under such borders it can settle below the largest client that fits,
+    // within the slack but not the best fit: on a tile off whole logical pixels (one on the edge
+    // of an output whose logical size, its mode over its scale, is not whole) or on a client
+    // grid finer than a logical pixel (fractional-scale-v2). Such an axis steps down the
+    // client's own grid instead, which reaches the largest fit; an axis on the grid keeps that
+    // descent, one axis at a time. An axis without a fit leaves the tile as it is, which is
+    // refused. A window on the grid on both axes takes the descent below, unchanged.
     QMarginsF borders;
     if (const auto decoration = nextDecoration()) {
         borders = decoration->nextState()->borders();
