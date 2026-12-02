@@ -121,6 +121,11 @@ protected:
     std::shared_ptr<const XdgSurfaceContent> m_pendingContentState;
     RectF m_windowGeometry;
 
+    // The client size on the output's pixels that a resize to the frame size asks for, before
+    // the client's own rounding: per axis, frame first where the next decoration's borders are
+    // whole pixels at the scale, and client first where they are not.
+    QSizeF requestedDeviceClientSize(const QSizeF &frameSize, qreal scale) const;
+
 private:
     friend class ::TestXdgShellWindow;
 
@@ -333,6 +338,10 @@ private:
     bool isResizableWithoutFullScreen() const;
     AssignmentStepResult normalizeTransientRestore(AssignmentStepResult continuation, quint64 generation, quint64 sequence) override;
     bool isTransientRestoreFrameFeasible(const RectF &target) const;
+    // One axis of a transient tile's fit (transientTileFrame): the frame length inside the tile
+    // length under the axis's borders, or none within the bounded search.
+    KWIN_EXPORT static std::optional<qreal> fitLegacyTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale);
+    KWIN_EXPORT static std::optional<qreal> fitClientGridTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale);
     // Advanced by every requested-fullscreen write, the state the client is told; the intent
     // revision is advanced by those writes and by every requested-output write as well, since the
     // owned geometry depends on both while the publication depends on the state alone.

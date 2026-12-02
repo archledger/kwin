@@ -82,6 +82,24 @@ static bool samePixels(const RectF &left, const RectF &right, qreal scale)
     return samePixels(left.x(), right.x(), scale) && samePixels(left.y(), right.y(), scale) && samePixels(left.size(), right.size(), scale);
 }
 
+// Whether an axis's decoration borders add up to whole pixels of the output. A committed frame
+// is the client on the output's pixels plus the borders. Where the borders are whole pixels,
+// rounding the requested frame and then removing them gives the same client; where they are
+// not (a title bar of 50 at 133% is 66.67 pixels), the two orders differ, and only rounding the
+// client first asks for the frame the window commits.
+static bool bordersOnPixelGrid(qreal leading, qreal trailing, qreal scale)
+{
+    const qreal borders = leading + trailing;
+    return samePixels(snapToPixels(borders, scale), borders, scale);
+}
+
+// The client length on the output's pixels that a frame length asks for, rounded client first.
+// Same operand order as QSizeF::shrunkBy.
+static qreal clientFirstDeviceLength(qreal frame, qreal leading, qreal trailing, qreal scale)
+{
+    return snapToPixels(frame - leading - trailing, scale);
+}
+
 XdgSurfaceWindow::XdgSurfaceWindow(XdgSurfaceInterface *shellSurface)
     : WaylandWindow(shellSurface->surface())
     , m_shellSurface(shellSurface)
@@ -294,6 +312,21 @@ void XdgSurfaceWindow::dispatchAssignmentGeometryRequest(const RectF &rect, Move
     dispatchMoveResize(rect, mode, &request);
 }
 
+QSizeF XdgSurfaceWindow::requestedDeviceClientSize(const QSizeF &frameSize, qreal scale) const
+{
+    QSizeF client = nextFrameSizeToClientSize(snapToPixels(frameSize, scale));
+    if (const auto decoration = nextDecoration()) {
+        const QMarginsF borders = decoration->nextState()->borders();
+        if (!bordersOnPixelGrid(borders.left(), borders.right(), scale)) {
+            client.setWidth(clientFirstDeviceLength(frameSize.width(), borders.left(), borders.right(), scale));
+        }
+        if (!bordersOnPixelGrid(borders.top(), borders.bottom(), scale)) {
+            client.setHeight(clientFirstDeviceLength(frameSize.height(), borders.top(), borders.bottom(), scale));
+        }
+    }
+    return client;
+}
+
 void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode, AssignmentGeometryRequest *guarded)
 {
     const auto generation = geometryRequestGeneration();
@@ -321,10 +354,10 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
 
     if (mode != MoveResizeMode::Move) {
         // xdg-shell doesn't support fractional sizes, so the requested
-        // and current client sizes have to be rounded to integers
-        const QSizeF requestedFrameSize = snapToPixels(rect.size(), nextTargetScale());
-        const QSizeF requestedClientSize = nextFrameSizeToClientSize(requestedFrameSize);
-        const QSizeF roundedRequestedClientSize = surface()->snappedSize(requestedClientSize);
+        // and current client sizes have to be rounded to integers. The requested client is
+        // rounded per axis as sendRoleConfigure rounds it: frame first where the borders are
+        // whole pixels, client first where they are not.
+        const QSizeF roundedRequestedClientSize = surface()->snappedSize(requestedDeviceClientSize(rect.size(), nextTargetScale()));
 
         const QSizeF roundedClientSize = surface()->snappedSize(clientSize());
         geometryResizeSubmitted(generation);
@@ -830,16 +863,26 @@ XdgSurfaceConfigure *XdgToplevelWindow::sendRoleConfigure()
     surface()->setPreferredColorDescription(preferredColorDescription());
 
     QSizeF framePadding(0, 0);
+    QMarginsF borders;
     if (m_nextDecoration) {
-        const auto borders = m_nextDecorationState->borders();
+        borders = m_nextDecorationState->borders();
         framePadding.setWidth(borders.left() + borders.right());
         framePadding.setHeight(borders.top() + borders.bottom());
     }
 
-    QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), nextTargetScale());
+    const qreal scale = nextTargetScale();
+    QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), scale);
     if (!nextClientSize.isEmpty()) {
-        nextClientSize.setWidth(std::max(1.0, nextClientSize.width() - framePadding.width()));
-        nextClientSize.setHeight(std::max(1.0, nextClientSize.height() - framePadding.height()));
+        // The same per-axis rule as dispatchMoveResize: frame first where the borders are whole
+        // pixels, client first where they are not.
+        const qreal width = bordersOnPixelGrid(borders.left(), borders.right(), scale)
+            ? nextClientSize.width() - framePadding.width()
+            : clientFirstDeviceLength(moveResizeGeometry().width(), borders.left(), borders.right(), scale);
+        const qreal height = bordersOnPixelGrid(borders.top(), borders.bottom(), scale)
+            ? nextClientSize.height() - framePadding.height()
+            : clientFirstDeviceLength(moveResizeGeometry().height(), borders.top(), borders.bottom(), scale);
+        nextClientSize.setWidth(std::max(1.0, width));
+        nextClientSize.setHeight(std::max(1.0, height));
     }
 
     if (nextClientSize.isEmpty()) {
@@ -1055,6 +1098,33 @@ RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
     if (tile.width() <= 0 || tile.height() <= 0 || scale <= 0 || clientScale <= 0) {
         return tile;
     }
+    // Under borders off the output's pixel grid on an axis (a title bar of 50 at 133% is 66.67
+    // device pixels) a request rounds the client first (requestedDeviceClientSize). The
+    // device-pixel descent below starts from the tile's rounded length and rounds the client
+    // from the frame, so under such borders it can settle below the largest client that fits,
+    // within the slack but not the best fit: on a tile off whole logical pixels (one on the edge
+    // of an output whose logical size, its mode over its scale, is not whole) or on a client
+    // grid finer than a logical pixel (fractional-scale-v2). Such an axis steps down the
+    // client's own grid instead, which reaches the largest fit; an axis on the grid keeps that
+    // descent, one axis at a time. An axis without a fit leaves the tile as it is, which is
+    // refused. A window on the grid on both axes takes the descent below, unchanged.
+    QMarginsF borders;
+    if (const auto decoration = nextDecoration()) {
+        borders = decoration->nextState()->borders();
+    }
+    const bool wideOnGrid = bordersOnPixelGrid(borders.left(), borders.right(), scale);
+    const bool tallOnGrid = bordersOnPixelGrid(borders.top(), borders.bottom(), scale);
+    if (!wideOnGrid || !tallOnGrid) {
+        const auto width = wideOnGrid ? fitLegacyTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale)
+                                      : fitClientGridTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+        const auto height = tallOnGrid ? fitLegacyTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale)
+                                       : fitClientGridTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale);
+        if (!width || !height) {
+            return tile;
+        }
+        const RectF frame(tile.topLeft(), QSizeF(*width, *height));
+        return isTransientRestoreFrameFeasible(frame) ? frame : tile;
+    }
     // The size a request for the tile would publish is the tile's size taken to the output's
     // pixels, to the client's grid and back (dispatchMoveResize, then the commit), and each of
     // those roundings can go up: a 892-high tile at 133% under a 50.25 title bar asks the
@@ -1092,6 +1162,53 @@ RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
     return tile;
 }
 
+std::optional<qreal> XdgToplevelWindow::fitLegacyTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale)
+{
+    // One axis of the device-pixel descent in transientTileFrame, in the same budget and the
+    // same order of arithmetic: the frame length less the borders (QSizeF::shrunkBy), to the
+    // client's grid (SurfaceInterface::snappedSize), to the output's pixels and decorated again
+    // (QSizeF::grownBy). Every step of that loop works per axis, and it steps an axis only while
+    // that axis is over the tile, so an axis settles here where it settles there. Keep the two
+    // in step. A client of no length is no fit; that loop's frame for it is never feasible.
+    const int steps = int(std::min(std::ceil(scale / clientScale), 64.0)) + 2;
+    qreal length = std::round(tile * scale);
+    for (int step = 0; step <= steps && length > 0; ++step) {
+        const qreal client = std::round((length / scale - leading - trailing) * clientScale) / clientScale;
+        if (client <= 0) {
+            return std::nullopt;
+        }
+        const qreal image = snapToPixels(client, scale) + leading + trailing;
+        if (!(image > tile && !samePixels(image, tile, scale))) {
+            return image;
+        }
+        --length;
+    }
+    return std::nullopt;
+}
+
+std::optional<qreal> XdgToplevelWindow::fitClientGridTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale)
+{
+    // Whole steps of the client's grid down from just above the client the tile asks for (a
+    // device pixel and a step over it), each counted as an integer: a length stepped down by
+    // repeated subtraction drifts off that grid and decorates to a frame no commit gives. The
+    // start is about a device pixel and a step and a half over the best fit at most, which
+    // bounds the count; the cap makes an absurd ratio of the two scales a refusal, never a long loop.
+    const int steps = int(std::min(std::ceil(2 * clientScale / scale), 64.0)) + 4;
+    const qreal start = std::round((clientFirstDeviceLength(tile, leading, trailing, scale) + 1 / scale) * clientScale);
+    if (!std::isfinite(start) || std::abs(start) >= qreal(qint64(1) << 53)) {
+        return std::nullopt;
+    }
+    qint64 count = qint64(start) + 1;
+    for (int step = 0; step <= steps && count >= 1; ++step) {
+        const qreal image = snapToPixels(count / clientScale, scale) + leading + trailing;
+        if (!(image > tile && !samePixels(image, tile, scale))) {
+            return image;
+        }
+        --count;
+    }
+    return std::nullopt;
+}
+
 RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
 {
     // The frame itself wherever the window reaches it: on the output it was taken on, and on
@@ -1108,10 +1225,11 @@ RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
     if (floating.width() <= 0 || floating.height() <= 0 || scale <= 0) {
         return floating;
     }
-    // What a request for the frame publishes (dispatchMoveResize, then the commit): the size
-    // to the output's pixels, to the client's grid and back. The corner stays. Where even
-    // that is not reachable (the client's size limits) the frame is left as it is.
-    const QSizeF client = surface()->snappedSize(nextFrameSizeToClientSize(snapToPixels(floating.size(), scale)));
+    // What a request for the frame publishes (dispatchMoveResize, then the commit): the client
+    // size it asks for (requestedDeviceClientSize), to the client's grid and back. The corner
+    // stays. Where even that is not reachable (the client's size limits) the frame is left as
+    // it is.
+    const QSizeF client = surface()->snappedSize(requestedDeviceClientSize(floating.size(), scale));
     const RectF image(floating.topLeft(), nextClientSizeToFrameSize(snapToPixels(client, scale)));
     return isTransientRestoreFrameFeasible(image) ? image : floating;
 }
@@ -1154,17 +1272,17 @@ bool XdgToplevelWindow::isTransientRestoreFrameFeasible(const RectF &target) con
     if (!samePixels(constrainFrameSize(target.size()), target.size(), scale)) {
         return false;
     }
-    const auto snappedFrame = snapToPixels(target.size(), scale);
-    if (!samePixels(snappedFrame, target.size(), scale)) {
-        return false;
-    }
     // The size a configure can carry is on the client's own grid (whole logical pixels without
     // fractional-scale-v2), and the client size under this frame need not be on it: a title bar
     // snapped to the output's pixels leaves a fractional client height under a whole frame. The
-    // frame is reachable when the round trip lands on it - the size the client is asked for,
-    // snapped back to the output's pixels and decorated again - which is the path a geometry
-    // request takes (moveResizeInternal, then the commit's clientGeometry).
-    const auto client = surface()->snappedSize(nextFrameSizeToClientSize(snappedFrame));
+    // frame is reachable when the round trip lands on it - the client size a request for it asks
+    // for (requestedDeviceClientSize), snapped back to the output's pixels and decorated again -
+    // which is the path a geometry request takes (moveResizeInternal, then the commit's
+    // clientGeometry). The round trip alone decides. Under borders on the output's pixel grid it
+    // always lands on that grid, so a frame off the grid fails it as it failed the separate grid
+    // check this replaces; under borders off the grid every committed frame is off it too, and
+    // is reachable all the same.
+    const auto client = surface()->snappedSize(requestedDeviceClientSize(target.size(), scale));
     const auto roundTrip = nextClientSizeToFrameSize(snapToPixels(client, scale));
     return samePixels(roundTrip, target.size(), scale);
 }
