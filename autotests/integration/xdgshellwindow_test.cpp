@@ -406,6 +406,7 @@ private Q_SLOTS:
     void testTransientTilingFacadeScales();
     void testTransientTilingFacadeBordersChangeWhenTiled();
     void testTransientTilingFacadeKeyConflict();
+    void testTransientTilingFacadeDesktopFilePath();
     void testTransientTilingFacadeReleasedMaster_data();
     void testTransientTilingFacadeReleasedMaster();
     void testTransientFloatingFrameOnAnotherScale_data();
@@ -11589,6 +11590,44 @@ void TestXdgShellWindow::testTransientTilingFacadeKeyConflict()
     QCOMPARE(again.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Accepted));
     QCOMPARE(facade.admitTile(again.value(QStringLiteral("generation")).toInt(), master, token), int(TransientTileController::Result::Busy));
     QCOMPARE(facade.releaseTile(again.value(QStringLiteral("generation")).toInt()), int(TransientTileController::Result::Accepted));
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeDesktopFilePath()
+{
+    // A desktop file name may be an absolute path (an app id or a window rule can give one, and
+    // Window::findDesktopFile accepts it). The facade's default key must be the controller's, the
+    // file's basename minus .desktop, so the window it tracks is a window it can admit.
+    const TilingFacade facade;
+    QVERIFY(facade.api);
+    QVERIFY(!facade.hasTree());
+    const auto releaseTree = qScopeGuard([&]() {
+        if (facade.hasTree()) {
+            facade.releaseTile(facade.generation());
+        }
+    });
+    const QString path = QStringLiteral("/usr/share/applications/org.example.facade.path.desktop");
+    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shell(Test::createXdgToplevelSurface(surface.get()));
+    shell->set_app_id(path);
+    QSignalSpy configure(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(200, 100), Qt::red);
+    QVERIFY(window);
+    QCOMPARE(window->desktopFileName(), path);
+    QVERIFY(!configure.isEmpty() || configure.wait());
+    shell->xdgSurface()->ack_configure(configure.last().at(0).toUInt());
+    configure.clear();
+    Test::render(surface.get(), QSize(200, 100), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QObject provider;
+    const QString token = facade.registerProvider(&provider);
+    QVERIFY(!token.isEmpty());
+    QVERIFY(facade.trackWindow(window));
+    QCOMPARE(facade.record(token, 1, window, scriptRecord(window->frameGeometry()), 1), int(TransientPlacementWriter::Result::Accepted));
+    auto output = window->moveResizeOutput();
+    auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const QVariantMap tree = facade.createTile(output, desktop, QRectF(0, 0, 0.5, 1));
+    QCOMPARE(tree.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Accepted));
+    QCOMPARE(facade.admitTile(tree.value(QStringLiteral("generation")).toInt(), window, token), int(TransientTileController::Result::Accepted));
 }
 
 namespace
