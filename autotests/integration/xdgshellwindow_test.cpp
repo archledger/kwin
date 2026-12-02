@@ -432,6 +432,10 @@ private Q_SLOTS:
     void testTransientTilingFacadeOffGridBorders();
     void testTransientOffGridSizeLimits_data();
     void testTransientOffGridSizeLimits();
+    void testOffGridMaximizeRestoreFinalState_data();
+    void testOffGridMaximizeRestoreFinalState();
+    void testOffGridRestoreContextFinalState_data();
+    void testOffGridRestoreContextFinalState();
     void testTransientTilingFacadeProviderKeepsRecording_data();
     void testTransientTilingFacadeProviderKeepsRecording();
     void testControllerProviderRecordDuringApplication();
@@ -12648,6 +12652,9 @@ struct OffGridClient
     // Whether KWin waits on the client for a geometry (hasPendingNativeGeometry, which only the
     // test itself may call), set by the test before the client is shown.
     std::function<bool(Window *)> pending;
+    // The borders the decoration keeps; a test may change them, and the decoration keeps the new
+    // ones from then on. Unset: the decoration's own borders, adjusted as it likes.
+    std::shared_ptr<QMarginsF> borders;
 
     bool follow()
     {
@@ -12679,11 +12686,12 @@ struct OffGridClient
     }
 };
 
-// The same client at another scale and position, under any borders.
-bool showOffGridClient(OffGridClient &client, qreal scale, const QMarginsF &borders, int clientHeight, const QString &key, const QPointF &position)
+// The same client on any outputs, on the one at 100,100, decorated with the borders it keeps or,
+// without them, with the decoration's own.
+bool showOffGridClientOn(OffGridClient &client, const QList<Test::OutputInfo> &outputs, qreal scale, bool decorated,
+                         const std::optional<QMarginsF> &borders, int clientHeight, const QString &key, const QPointF &position)
 {
-    const bool decorated = !borders.isNull();
-    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}});
+    Test::setOutputConfig(outputs);
     workspace()->setActiveOutput(QPoint(100, 100));
     client.surface = Test::createSurface();
     client.shell = Test::createXdgToplevelSurface(client.surface.get(), Test::CreationSetup::CreateOnly);
@@ -12707,17 +12715,18 @@ bool showOffGridClient(OffGridClient &client, qreal scale, const QMarginsF &bord
     if (!client.window || client.window->isDecorated() != decorated || !client.follow()) {
         return false;
     }
-    if (decorated) {
+    if (decorated && borders) {
         client.context = std::make_unique<QObject>();
+        client.borders = std::make_shared<QMarginsF>(*borders);
         auto decoration = client.window->nextDecoration();
-        QObject::connect(decoration, &KDecoration3::Decoration::nextStateChanged, client.context.get(), [decoration, borders](auto state) {
-            if (state->borders() != borders) {
-                state->setBorders(borders);
+        QObject::connect(decoration, &KDecoration3::Decoration::nextStateChanged, client.context.get(), [decoration, kept = client.borders](auto state) {
+            if (state->borders() != *kept) {
+                state->setBorders(*kept);
                 Q_EMIT decoration->nextStateChanged(state);
             }
         });
         auto state = decoration->nextState();
-        state->setBorders(borders);
+        state->setBorders(*borders);
         Q_EMIT decoration->nextStateChanged(state);
         if (!client.follow()) {
             return false;
@@ -12729,8 +12738,15 @@ bool showOffGridClient(OffGridClient &client, qreal scale, const QMarginsF &bord
     }
     return client.window->nextTargetScale() == scale && client.committed == QSize(420, clientHeight)
         && client.window->clientSize() == snapToPixels(QSizeF(client.committed), scale)
-        && (!decorated || client.window->nextDecoration()->nextState()->borders() == borders)
+        && (!decorated || !borders || client.window->nextDecoration()->nextState()->borders() == *borders)
         && exactFrame(client.window->moveResizeGeometry(), client.window->frameGeometry());
+}
+
+// The same client at another scale and position, under any borders.
+bool showOffGridClient(OffGridClient &client, qreal scale, const QMarginsF &borders, int clientHeight, const QString &key, const QPointF &position)
+{
+    return showOffGridClientOn(client, {Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}}, scale, !borders.isNull(),
+                               borders, clientHeight, key, position);
 }
 
 bool showOffGridClient(OffGridClient &client, qreal titleBar, int clientHeight, const QString &key)
@@ -13043,6 +13059,446 @@ void TestXdgShellWindow::testTransientTileFrameExhaustion()
     QVERIFY(!client.configure->wait(100));
     QVERIFY2(exactFrame(window->frameGeometry(), floating), frameText(window->frameGeometry()).constData());
     QVERIFY2(exactFrame(window->moveResizeGeometry(), floating), frameText(window->moveResizeGeometry()).constData());
+}
+
+namespace
+{
+
+// What an explicit untile or restore that does not start must leave as it was: the window's
+// states and geometry, its ownership and the placement writer's record and reservation.
+struct RestoreFinalState
+{
+    MaximizeMode requestedMaximize = MaximizeRestore;
+    MaximizeMode maximize = MaximizeRestore;
+    bool requestedFullScreen = false;
+    bool fullScreen = false;
+    QRectF frame;
+    QRectF moveResize;
+    bool owned = false;
+    int phase = -1;
+    quint64 generation = 0;
+    bool restoreAttempt = false;
+    quint64 geometryRequest = 0;
+    Tile *requestedTile = nullptr;
+    Tile *tile = nullptr;
+    bool reserved = false;
+    QMap<QString, QRectF> entries;
+    quint64 mapRevision = 0;
+    quint64 persistedRevision = 0;
+    bool dirty = false;
+    quint64 providerRevision = 0;
+};
+
+// The fields that differ, by name; empty when none does. Frames compare exactly.
+QByteArray restoreStateDifference(const RestoreFinalState &before, const RestoreFinalState &after)
+{
+    QByteArray difference;
+    const auto check = [&difference](bool same, const char *field) {
+        if (!same) {
+            difference += QByteArray(field) + ' ';
+        }
+    };
+    check(before.requestedMaximize == after.requestedMaximize, "requestedMaximize");
+    check(before.maximize == after.maximize, "maximize");
+    check(before.requestedFullScreen == after.requestedFullScreen, "requestedFullScreen");
+    check(before.fullScreen == after.fullScreen, "fullScreen");
+    check(exactFrame(before.frame, after.frame), "frame");
+    check(exactFrame(before.moveResize, after.moveResize), "moveResize");
+    check(before.owned == after.owned, "owned");
+    check(before.phase == after.phase, "phase");
+    check(before.generation == after.generation, "generation");
+    check(before.restoreAttempt == after.restoreAttempt, "restoreAttempt");
+    check(before.geometryRequest == after.geometryRequest, "geometryRequest");
+    check(before.requestedTile == after.requestedTile, "requestedTile");
+    check(before.tile == after.tile, "tile");
+    check(before.reserved == after.reserved, "reserved");
+    bool sameEntries = before.entries.keys() == after.entries.keys();
+    for (auto it = before.entries.cbegin(); sameEntries && it != before.entries.cend(); ++it) {
+        sameEntries = exactFrame(it.value(), after.entries.value(it.key()));
+    }
+    check(sameEntries, "entries");
+    check(before.mapRevision == after.mapRevision, "mapRevision");
+    check(before.persistedRevision == after.persistedRevision, "persistedRevision");
+    check(before.dirty == after.dirty, "dirty");
+    check(before.providerRevision == after.providerRevision, "providerRevision");
+    return difference;
+}
+
+// Whether a frame's size is on the output's pixel grid at the scale.
+bool sizeOnPixelGrid(const QSizeF &size, qreal scale)
+{
+    const auto onGrid = [scale](qreal length) {
+        return std::abs(snapToPixels(length, scale) - length) * scale < 1.0 / 1024;
+    };
+    return onGrid(size.width()) && onGrid(size.height());
+}
+
+} // namespace
+
+void TestXdgShellWindow::testOffGridMaximizeRestoreFinalState_data()
+{
+    QTest::addColumn<int>("exit");
+    QTest::addColumn<bool>("decorated");
+    QTest::addColumn<qreal>("titleBar");
+    QTest::addColumn<bool>("floatingOnGrid");
+    QTest::addColumn<int>("expected");
+    using Consumption = Window::TransientRestoreConsumption;
+    // exit 0: the explicit untile or restore while maximized; 1: the owned un-maximize first,
+    // then the explicit restore; 2: the explicit restore while fullscreen. A title bar below 0 is
+    // the decoration's own. At 133% a title bar of 50.25 (67 device pixels) and none keep the
+    // floating frame on the output's pixel grid; one of 50 (66.67) does not.
+    QTest::newRow("4a-title50.25") << 0 << true << 50.25 << true << int(Consumption::RestoreStarted);
+    QTest::newRow("4a-undecorated") << 0 << false << 0.0 << true << int(Consumption::RestoreStarted);
+    QTest::newRow("4b-title50") << 0 << true << 50.0 << false << int(Consumption::NoStart);
+    QTest::newRow("4c-title50") << 1 << true << 50.0 << false << int(Consumption::RestoreStarted);
+    QTest::newRow("4c-title50.25") << 1 << true << 50.25 << true << int(Consumption::RestoreStarted);
+    QTest::newRow("4d-fullscreen-own-borders") << 2 << true << -1.0 << true << int(Consumption::RestoreStarted);
+    QTest::newRow("4d-fullscreen-title50") << 2 << true << 50.0 << false << int(Consumption::NoStart);
+}
+
+void TestXdgShellWindow::testOffGridMaximizeRestoreFinalState()
+{
+    // An owned window at 133%, maximized or fullscreen, and its explicit untile or restore. While
+    // maximized with a decoration, or fullscreen with a server decoration to come back, the
+    // borders the window restores with are not known yet, so a floating frame off the output's
+    // pixel grid is refused before anything changes (xdgshellwindow.cpp, the early frame-grid
+    // check in claimTransientRestoreWithMaximizeNormalization): no start, and every field as it
+    // was. A frame on the grid restores exactly, and so does any frame once the owned
+    // un-maximize has returned the window to its tile.
+    QFETCH(int, exit);
+    QFETCH(bool, decorated);
+    QFETCH(qreal, titleBar);
+    QFETCH(bool, floatingOnGrid);
+    QFETCH(int, expected);
+    using Consumption = Window::TransientRestoreConsumption;
+    using Result = TransientTileController::Result;
+    const qreal scale = 4.0 / 3.0;
+    const QString key = QStringLiteral("org.example.offgrid.final.") + QString::fromLatin1(QTest::currentDataTag()).remove(QLatin1Char('.'));
+    OffGridClient client;
+    client.pending = [](Window *window) {
+        return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
+    };
+    const std::optional<QMarginsF> borders = !decorated || titleBar < 0 ? std::nullopt : std::optional<QMarginsF>(QMarginsF(0, titleBar, 0, 0));
+    QVERIFY(showOffGridClientOn(client, {Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}}, scale, decorated, borders, 300,
+                                key, QPointF(336, 156)));
+    Window *window = client.window;
+    const QRectF floating = window->frameGeometry();
+    QCOMPARE(floating.topLeft(), QPointF(336, 156));
+    QVERIFY2(sizeOnPixelGrid(floating.size(), scale) == floatingOnGrid, frameText(floating).constData());
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    QVERIFY(writer.trackWindow(id, key));
+    QCOMPARE(writer.record(token, 1, {id, scriptRecord(floating), 1, TransientPlacementWriter::Origin::Manual}), TransientPlacementWriter::Result::Accepted);
+    TransientTileController controller;
+    auto output = window->moveResizeOutput();
+    QCOMPARE(controller.createTree(workspace()->tileManager(output), VirtualDesktopManager::self()->currentDesktop(output), RectF(0, 0, 0.5, 1)), Result::Accepted);
+    Tile *leaf = controller.tile();
+    const auto admission = writer.snapshot();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, admission.providerRevision, admission.mapRevision), Result::Accepted);
+    QVERIFY(client.follow());
+    QVERIFY(client.answerAll());
+    QVERIFY(window->m_transientOwnership);
+    QCOMPARE(window->m_transientOwnership->phase, Window::TransientOwnershipPhase::Owned);
+    const auto generation = window->m_transientOwnership->generation;
+    QCOMPARE(window->tile(), leaf);
+    const QRectF tiled = window->frameGeometry();
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), tiled), frameText(window->moveResizeGeometry()).constData());
+    const auto state = [&]() {
+        RestoreFinalState s;
+        s.requestedMaximize = window->requestedMaximizeMode();
+        s.maximize = window->maximizeMode();
+        s.requestedFullScreen = window->isRequestedFullScreen();
+        s.fullScreen = window->isFullScreen();
+        s.frame = window->frameGeometry();
+        s.moveResize = window->moveResizeGeometry();
+        s.owned = bool(window->m_transientOwnership);
+        if (window->m_transientOwnership) {
+            s.phase = int(window->m_transientOwnership->phase);
+            s.generation = window->m_transientOwnership->generation;
+            s.restoreAttempt = bool(window->m_transientOwnership->restoreAttempt);
+        }
+        s.geometryRequest = window->geometryRequestGeneration();
+        s.requestedTile = window->requestedTile();
+        s.tile = window->tile();
+        s.reserved = writer.isReserved(id);
+        const auto snapshot = writer.snapshot();
+        s.entries = snapshot.entries;
+        s.mapRevision = snapshot.mapRevision;
+        s.persistedRevision = snapshot.persistedRevision;
+        s.dirty = snapshot.dirty;
+        s.providerRevision = snapshot.providerRevision;
+        return s;
+    };
+    const auto owned = [&]() {
+        return window->m_transientOwnership && window->m_transientOwnership->phase == Window::TransientOwnershipPhase::Owned
+            && window->m_transientOwnership->generation == generation && !window->m_transientOwnership->restoreAttempt
+            && writer.ownsReservation(id, QString::number(generation)) && window->requestedTile() == leaf;
+    };
+
+    if (exit == 2) {
+        window->setFullScreen(true);
+        QVERIFY(client.answerAll());
+        QVERIFY(window->isRequestedFullScreen());
+        QVERIFY(window->isFullScreen());
+    } else {
+        window->maximize(MaximizeFull);
+        QVERIFY(client.answerAll());
+        QCOMPARE(window->requestedMaximizeMode(), MaximizeFull);
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+    }
+    QVERIFY(owned());
+    if (exit == 1) {
+        // The owned un-maximize returns the window to its tile, exactly.
+        window->maximize(MaximizeRestore);
+        QVERIFY(client.answerAll());
+        QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+        QVERIFY2(exactFrame(window->frameGeometry(), tiled), frameText(window->frameGeometry()).constData());
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), tiled), frameText(window->moveResizeGeometry()).constData());
+        QCOMPARE(window->tile(), leaf);
+        QVERIFY(owned());
+    }
+
+    const RestoreFinalState before = state();
+    QSignalSpy completed(window, &Window::transientRestorationCompleted);
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    QCOMPARE(int(window->consumeExplicitUntileOrRestore()), expected);
+    if (expected == int(Consumption::NoStart)) {
+        QVERIFY(!client.configure->wait(100));
+        const QByteArray difference = restoreStateDifference(before, state());
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QVERIFY(owned());
+        QCOMPARE(window->isFullScreen(), exit == 2);
+        QCOMPARE(window->maximizeMode(), exit == 2 ? MaximizeRestore : MaximizeFull);
+        QVERIFY(completed.isEmpty());
+        return;
+    }
+    QVERIFY(client.follow());
+    QVERIFY(client.answerAll());
+    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+    QVERIFY(!window->isRequestedFullScreen());
+    QVERIFY(!window->isFullScreen());
+    QCOMPARE(window->isDecorated(), decorated);
+    if (borders) {
+        QCOMPARE(window->nextDecoration()->nextState()->borders(), *borders);
+    }
+    QVERIFY2(exactFrame(window->frameGeometry(), floating), frameText(window->frameGeometry()).constData());
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), floating), frameText(window->moveResizeGeometry()).constData());
+    QCOMPARE(completed.count(), 1);
+    QVERIFY(!window->m_transientOwnership);
+    QVERIFY(!writer.isReserved(id));
+    QVERIFY(!window->requestedTile());
+    QVERIFY(!client.pending(window));
+    QVERIFY(!client.configure->wait(100));
+}
+
+void TestXdgShellWindow::testOffGridRestoreContextFinalState_data()
+{
+    QTest::addColumn<int>("context");
+    QTest::addColumn<qreal>("titleBar");
+    QTest::addColumn<qreal>("changedTitleBar");
+    QTest::addColumn<int>("expected");
+    using Consumption = Window::TransientRestoreConsumption;
+    // context 0: the floating frame's size was taken on an output at 100% and the window is owned
+    // and maximized on one at 133%; 1: the title bar changes while the window is tiled; 2: a tile
+    // at the edge of an output whose logical width is not whole (1333 device pixels at 133%,
+    // 999.75), then the explicit restore; 3: the same tile, maximized, then the explicit
+    // restore; 4: the same tile, then the window is sent to an output at 100%.
+    QTest::newRow("5a-on-taken-at-100-title50.25") << 0 << 50.25 << 0.0 << int(Consumption::RestoreStarted);
+    QTest::newRow("5a-off-taken-at-100-title50") << 0 << 50.0 << 0.0 << int(Consumption::NoStart);
+    // Every client height under 50 is 50.25 plus a whole number of device pixels and a third,
+    // so a frame taken under 50.25 is not reachable under 50; under 51 and 50.75 (one device
+    // pixel more than 50.25 and 50) the frame is reached by a client one pixel shorter.
+    QTest::newRow("5b-50.25-to-50-not-reproducible") << 1 << 50.25 << 50.0 << int(Consumption::NoStart);
+    QTest::newRow("5b-50.25-to-51-reproducible") << 1 << 50.25 << 51.0 << int(Consumption::RestoreStarted);
+    QTest::newRow("5b-50-to-50.75-reproducible") << 1 << 50.0 << 50.75 << int(Consumption::RestoreStarted);
+    QTest::newRow("5c-edge-restore-title50") << 2 << 50.0 << 0.0 << int(Consumption::RestoreStarted);
+    QTest::newRow("5c-edge-maximized-title50") << 3 << 50.0 << 0.0 << int(Consumption::NoStart);
+    QTest::newRow("5c-edge-maximized-title50.25") << 3 << 50.25 << 0.0 << int(Consumption::RestoreStarted);
+    QTest::newRow("5c-sent-to-another-output-title50") << 4 << 50.0 << 0.0 << int(Consumption::RestoreInFlight);
+}
+
+void TestXdgShellWindow::testOffGridRestoreContextFinalState()
+{
+    // The explicit untile or restore of an owned window under off-grid borders in the contexts
+    // around the tile: a floating frame whose size was taken at another scale, a decoration that
+    // changes while the window is tiled, and a tile at an output's edge with an output of
+    // another scale beside it. A restore that does not start changes nothing; one that starts
+    // ends exactly on the floating frame, on the output it was taken on.
+    QFETCH(int, context);
+    QFETCH(qreal, titleBar);
+    QFETCH(qreal, changedTitleBar);
+    QFETCH(int, expected);
+    using Consumption = Window::TransientRestoreConsumption;
+    using Result = TransientTileController::Result;
+    const qreal scale = 4.0 / 3.0;
+    const QString key = QStringLiteral("org.example.offgrid.context.") + QString::fromLatin1(QTest::currentDataTag()).remove(QLatin1Char('.'));
+    OffGridClient client;
+    client.pending = [](Window *window) {
+        return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
+    };
+    const QMarginsF borders(0, titleBar, 0, 0);
+    QList<Test::OutputInfo> outputs;
+    if (context == 0) {
+        outputs = {Test::OutputInfo{.geometry = Rect(0, 0, 1280, 1024), .scale = 1.0}, Test::OutputInfo{.geometry = Rect(1280, 0, 1440, 900), .scale = scale}};
+    } else if (context == 1) {
+        outputs = {Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}};
+    } else {
+        outputs = {Test::OutputInfo{.geometry = Rect(0, 0, 1000, 900), .scale = scale}, Test::OutputInfo{.geometry = Rect(1000, 0, 1280, 1024), .scale = 1.0}};
+    }
+    QVERIFY(showOffGridClientOn(client, outputs, context == 0 ? 1.0 : scale, true, borders, 300, key, QPointF(336, 156)));
+    Window *window = client.window;
+    QCOMPARE(workspace()->outputs().count(), outputs.count());
+    LogicalOutput *home = workspace()->outputAt(QPointF(100, 100));
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    QVERIFY(writer.trackWindow(id, key));
+    if (context == 0) {
+        const QSizeF taken = window->frameGeometry().size();
+        // 1617 and 156 are whole device pixels at 133%.
+        window->move(QPointF(1617, 156));
+        if (client.configure->wait(100) || client.pending(window)) {
+            QVERIFY(client.answerAll());
+        }
+        home = workspace()->outputAt(QPointF(1617 + 100, 256));
+        QCOMPARE(window->moveResizeOutput(), home);
+        QCOMPARE(window->nextTargetScale(), scale);
+        QVERIFY2(sameSize(window->frameGeometry().size(), taken), frameText(window->frameGeometry()).constData());
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
+        QVERIFY(sizeOnPixelGrid(taken, 1.0) == (titleBar == 50.0));
+    }
+    const QRectF floating = window->frameGeometry();
+    QCOMPARE(window->moveResizeOutput(), home);
+    // The provider records the frame where the window stands (the writer reserves only the frame
+    // it holds): for context 0 the size taken at 100%, now on the output at 133%.
+    QCOMPARE(writer.record(token, 1, {id, scriptRecord(floating), 1, TransientPlacementWriter::Origin::Manual}), TransientPlacementWriter::Result::Accepted);
+    QCOMPARE(sizeOnPixelGrid(floating.size(), scale), titleBar != 50.0);
+
+    TransientTileController controller;
+    const RectF relative = context >= 2 ? RectF(0.5, 0, 0.5, 1) : RectF(0, 0, 0.5, 1);
+    QCOMPARE(controller.createTree(workspace()->tileManager(home), VirtualDesktopManager::self()->currentDesktop(home), relative), Result::Accepted);
+    Tile *leaf = controller.tile();
+    if (context >= 2) {
+        // The tile ends at the output's edge, inside it by the padding: not a whole logical pixel.
+        QCOMPARE(home->geometryF().width(), 999.75);
+        QCOMPARE(leaf->windowGeometry().right(), 999.75 - 4);
+    }
+    const auto admission = writer.snapshot();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, admission.providerRevision, admission.mapRevision), Result::Accepted);
+    QVERIFY(client.follow());
+    QVERIFY(client.answerAll());
+    QVERIFY(window->m_transientOwnership);
+    QCOMPARE(window->m_transientOwnership->phase, Window::TransientOwnershipPhase::Owned);
+    QVERIFY2(exactFrame(QRectF(window->m_transientOwnership->floating), floating), frameText(window->m_transientOwnership->floating).constData());
+    const auto generation = window->m_transientOwnership->generation;
+    QCOMPARE(window->tile(), leaf);
+    QCOMPARE(window->moveResizeOutput(), home);
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
+    QVERIFY2(window->isTransientTileFrame(RectF(window->frameGeometry()), leaf->windowGeometry()), frameText(window->frameGeometry()).constData());
+    const auto state = [&]() {
+        RestoreFinalState s;
+        s.requestedMaximize = window->requestedMaximizeMode();
+        s.maximize = window->maximizeMode();
+        s.requestedFullScreen = window->isRequestedFullScreen();
+        s.fullScreen = window->isFullScreen();
+        s.frame = window->frameGeometry();
+        s.moveResize = window->moveResizeGeometry();
+        s.owned = bool(window->m_transientOwnership);
+        if (window->m_transientOwnership) {
+            s.phase = int(window->m_transientOwnership->phase);
+            s.generation = window->m_transientOwnership->generation;
+            s.restoreAttempt = bool(window->m_transientOwnership->restoreAttempt);
+        }
+        s.geometryRequest = window->geometryRequestGeneration();
+        s.requestedTile = window->requestedTile();
+        s.tile = window->tile();
+        s.reserved = writer.isReserved(id);
+        const auto snapshot = writer.snapshot();
+        s.entries = snapshot.entries;
+        s.mapRevision = snapshot.mapRevision;
+        s.persistedRevision = snapshot.persistedRevision;
+        s.dirty = snapshot.dirty;
+        s.providerRevision = snapshot.providerRevision;
+        return s;
+    };
+    const auto owned = [&]() {
+        return window->m_transientOwnership && window->m_transientOwnership->phase == Window::TransientOwnershipPhase::Owned
+            && window->m_transientOwnership->generation == generation && !window->m_transientOwnership->restoreAttempt
+            && writer.ownsReservation(id, QString::number(generation)) && window->requestedTile() == leaf;
+    };
+
+    if (context == 0 || context == 3) {
+        window->maximize(MaximizeFull);
+        QVERIFY(client.answerAll());
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+        QVERIFY(owned());
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
+    } else if (context == 1) {
+        // The decoration keeps the new title bar from now on.
+        *client.borders = QMarginsF(0, changedTitleBar, 0, 0);
+        auto next = window->nextDecoration()->nextState();
+        next->setBorders(*client.borders);
+        Q_EMIT window->nextDecoration()->nextStateChanged(next);
+        if (client.configure->wait(100) || client.pending(window)) {
+            QVERIFY(client.answerAll());
+        }
+        QCOMPARE(window->nextDecoration()->nextState()->borders(), *client.borders);
+        QVERIFY(owned());
+        QCOMPARE(window->tile(), leaf);
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
+    } else if (context == 4) {
+        LogicalOutput *other = workspace()->outputAt(QPointF(1100, 100));
+        QVERIFY(other != home);
+        window->sendToOutput(other);
+        QVERIFY(client.answerAll());
+        // The transfer releases the placement, as it does for any window (NT06); the window
+        // stands on the frame it asked for, on the other output.
+        QVERIFY(window->m_transientOwnership);
+        QCOMPARE(window->m_transientOwnership->phase, Window::TransientOwnershipPhase::Restoring);
+        QCOMPARE(window->moveResizeOutput(), other);
+        QCOMPARE(workspace()->outputAt(window->frameGeometry().center()), other);
+        QCOMPARE(window->nextTargetScale(), 1.0);
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
+    }
+
+    const RestoreFinalState before = state();
+    QSignalSpy completed(window, &Window::transientRestorationCompleted);
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    QCOMPARE(int(window->consumeExplicitUntileOrRestore()), expected);
+    if (expected != int(Consumption::RestoreStarted)) {
+        QVERIFY(!client.configure->wait(100));
+        const QByteArray difference = restoreStateDifference(before, state());
+        QVERIFY2(difference.isEmpty(), difference.constData());
+        QVERIFY(context == 4 || owned());
+        QVERIFY(completed.isEmpty());
+        return;
+    }
+    QVERIFY(client.follow());
+    QVERIFY(client.answerAll());
+    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+    QVERIFY2(exactFrame(window->frameGeometry(), floating), frameText(window->frameGeometry()).constData());
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), floating), frameText(window->moveResizeGeometry()).constData());
+    QCOMPARE(window->moveResizeOutput(), home);
+    QCOMPARE(workspace()->outputAt(window->frameGeometry().center()), home);
+    QCOMPARE(completed.count(), 1);
+    QVERIFY(!window->m_transientOwnership);
+    QVERIFY(!writer.isReserved(id));
+    QVERIFY(!window->requestedTile());
+    QVERIFY(!client.pending(window));
+    QVERIFY(!client.configure->wait(100));
 }
 
 void TestXdgShellWindow::testTransientTilingFacadeProviderKeepsRecording_data()
