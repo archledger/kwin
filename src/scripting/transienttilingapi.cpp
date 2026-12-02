@@ -18,20 +18,6 @@ namespace KWin
 
 using Origin = TransientPlacementWriter::Origin;
 
-static QString placementKeyForWindow(Window *window)
-{
-    // The controller's canonical key (transienttilecontroller.cpp:305): the desktop
-    // file's basename minus .desktop, else the resource class, lowercased.
-    QString name = window->desktopFileName();
-    if (name.isEmpty()) {
-        name = window->resourceClass();
-    }
-    if (name.endsWith(QLatin1String(".desktop"))) {
-        name.chop(8);
-    }
-    return name.toLower();
-}
-
 TransientTilingApi::TransientTilingApi(Workspace *workspace, QObject *parent)
     : QObject(parent)
     , m_workspace(workspace)
@@ -65,7 +51,7 @@ bool TransientTilingApi::trackWindow(Window *window, const QString &key)
     const QUuid id = window->internalId();
     // Tracking reports a key conflict before it returns, and the conflict's handlers run then.
     const QPointer<Window> guard(window);
-    if (!writer->trackWindow(id, key.isEmpty() ? placementKeyForWindow(window) : key)) {
+    if (!writer->trackWindow(id, key.isEmpty() ? TransientTileController::placementKey(window) : key)) {
         return false;
     }
     if (!guard) {
@@ -175,7 +161,7 @@ int TransientTilingApi::admitTile(int generation, Window *window, const QString 
         window,
         writer,
         QUuid(providerToken),
-        key.isEmpty() ? placementKeyForWindow(window) : key,
+        key.isEmpty() ? TransientTileController::placementKey(window) : key,
         snap.providerRevision,
         snap.mapRevision);
     if (result == TransientTileController::Result::Accepted) {
