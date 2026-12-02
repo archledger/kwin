@@ -465,6 +465,10 @@ private Q_SLOTS:
     void testRestoreCompletionPublishedContentLineage();
     void testRestoreCompletionPublishedNestedEventLoop_data();
     void testRestoreCompletionPublishedNestedEventLoop();
+    void testRestoreCompletionPublishedDuringCommit_data();
+    void testRestoreCompletionPublishedDuringCommit();
+    void testRestoreCompletionNestedNativeCommit();
+    void testRestoreCompletionPublishedSecondNestedEventLoop();
     void testRestorationStateContract_data();
     void testRestorationStateContract();
     void testOwnedCommandIntentMatrix_data();
@@ -13317,6 +13321,268 @@ void TestXdgShellWindow::testRestoreCompletionPublishedNestedEventLoop()
     QVERIFY2(failures.isEmpty(), failures.constData());
 }
 
+void TestXdgShellWindow::testRestoreCompletionPublishedDuringCommit_data()
+{
+    QTest::addColumn<qreal>("scale");
+    QTest::addColumn<qreal>("titleBar");
+    QTest::addColumn<int>("shape");
+    QTest::addColumn<bool>("nested");
+    // A handler of an acknowledged commit requests the untile before that commit has finished:
+    // shape 0, the admission's own configure answered late, from the tileChanged of its tile
+    // commit (its states already applied, the commit not yet finished); shape 1, an owned width
+    // request answered with the floating-size buffer, from the frameGeometryChanged of its
+    // placement (before its states apply). nested: the handler then dispatches a nested plain
+    // commit, which carries the unfinished content.
+    for (const auto &[name, scale, titleBar] : {std::tuple<const char *, qreal, qreal>{"100", 1.0, 0.0}, {"133-title-50", 4.0 / 3.0, 50.0}}) {
+        const QByteArray n(name);
+        QTest::newRow((n + "-late-admission-tile-same-commit").constData()) << scale << titleBar << 0 << false;
+        QTest::newRow((n + "-late-admission-tile-nested-plain-commit").constData()) << scale << titleBar << 0 << true;
+        QTest::newRow((n + "-late-owned-frame-same-commit").constData()) << scale << titleBar << 1 << false;
+        QTest::newRow((n + "-late-owned-frame-nested-plain-commit").constData()) << scale << titleBar << 1 << true;
+    }
+}
+
+void TestXdgShellWindow::testRestoreCompletionPublishedDuringCommit()
+{
+    // A position-only restore published while a commit is still applying an acknowledged
+    // configure was not published over settled content: neither that commit, a nested plain
+    // commit carrying its content, nor a later plain commit completes it. Its own configure does.
+    QFETCH(qreal, scale);
+    QFETCH(qreal, titleBar);
+    QFETCH(int, shape);
+    QFETCH(bool, nested);
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, scale, titleBar));
+    QVERIFY(publishedRestoreAdmit(&f, shape == 1, 1));
+    auto *xdg = static_cast<XdgToplevelWindow *>(f.client.window);
+    Window *window = f.client.window;
+    auto &client = f.client;
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    if (shape == 1) {
+        const RectF tile = f.controller->tile()->windowGeometry();
+        // Narrower and 60 to the right, so placing a floating-size buffer at it moves the frame.
+        const RectF narrower = window->transientTileFrame(RectF(tile.topLeft() + QPointF(60, 0), tile.size() - QSizeF(60, 0)));
+        const auto request = window->requestMoveResizeForOwnership(narrower, Window::MoveResizeMode::MoveResize, window->makeTileAssignmentFence(), f.generation);
+        QCOMPARE(request.dispatch, Window::AssignmentRequestDispatch::Queued);
+    }
+    QVERIFY(client.configure->wait());
+    const quint32 olderSerial = client.configure->last().at(0).toUInt();
+    if (shape == 0) {
+        QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), f.floatingBuffer);
+    }
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+
+    int calls = 0;
+    bool unsettled = false;
+    bool published = false;
+    quint64 commitGeneration = 0;
+    auto consumption = Window::TransientRestoreConsumption::NotOwned;
+    auto context = std::make_unique<QObject>();
+    const auto handler = [&]() {
+        if (calls++) {
+            return;
+        }
+        unsettled = bool(xdg->m_pendingContentState) && xdg->m_lastAcknowledgedConfigure;
+        consumption = window->consumeExplicitUntileOrRestore();
+        published = window->m_transientOwnership && window->m_transientOwnership->restoreAttempt
+            && window->m_transientOwnership->restoreAttempt->publishedWithoutConfigure;
+        commitGeneration = xdg->m_configureCommitGeneration;
+        if (nested) {
+            Q_EMIT window->surface()->committed();
+        }
+    };
+    if (shape == 0) {
+        connect(window, &Window::tileChanged, context.get(), handler);
+    } else {
+        connect(window, &Window::frameGeometryChanged, context.get(), handler);
+    }
+    client.shell->xdgSurface()->ack_configure(olderSerial);
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    context.reset();
+    QVERIFY(calls > 0);
+    QVERIFY2(unsettled, "the handler did not run while the acknowledged content was applying");
+    QCOMPARE(consumption, Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(published);
+    QCOMPARE(xdg->m_configureCommitGeneration, commitGeneration + (nested ? 1 : 0));
+    publishedRestoreStep(&f, nested ? "acknowledged commit, untile and nested plain commit" : "acknowledged commit with the untile");
+
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    publishedRestoreStep(&f, "plain commit after it");
+
+    while (client.configure->wait(200)) {
+    }
+    std::optional<quint32> restoreSerial;
+    QSize restoreSize;
+    for (int i = 0; i < client.configure->count(); ++i) {
+        const quint32 serial = client.configure->at(i).at(0).toUInt();
+        for (const XdgSurfaceConfigure *event : std::as_const(xdg->m_configureEvents)) {
+            if (event->serial == serial && event->origin.kind == Window::GeometryRequestOrigin::Kind::Restoration && event->origin == window->m_geometryRequestOrigin) {
+                restoreSerial = serial;
+                restoreSize = client.toplevelConfigure->at(i).at(0).value<QSize>();
+            }
+        }
+    }
+    QVERIFY2(restoreSerial || f.emissions.count(), "no configure of the live restoration");
+    if (restoreSerial) {
+        QCOMPARE(restoreSize, f.floatingBuffer);
+        client.shell->xdgSurface()->ack_configure(*restoreSerial);
+        Test::render(client.surface.get(), restoreSize, Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+    publishedRestoreStep(&f, "restore configure acknowledged and committed");
+    const QByteArray failures = publishedRestoreFailures(f, 2);
+    QVERIFY2(failures.isEmpty(), failures.constData());
+}
+
+void TestXdgShellWindow::testRestoreCompletionPublishedSecondNestedEventLoop()
+{
+    // Test-only reentrancy, as testRestoreCompletionPublishedNestedEventLoop: the claim's event
+    // loop sends the release's configure with the pre-restore origin and the client answers it;
+    // a second loop, run from the dispatch's frameGeometryChanged, applies that answer. The
+    // restore returns published with no configure outstanding and no plain-commit authority, so
+    // it needs a configure of its own; a plain commit must not complete it, that configure must.
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1.0, 0.0));
+    QVERIFY(publishedRestoreAdmit(&f, true, 1));
+    auto *xdg = static_cast<XdgToplevelWindow *>(f.client.window);
+    Window *window = f.client.window;
+    auto &client = f.client;
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    int first = 0;
+    int second = 0;
+    bool answered = false;
+    bool applied = false;
+    auto context = std::make_unique<QObject>();
+    connect(window, &Window::requestedTileChanged, context.get(), [&]() {
+        if (first++) {
+            return;
+        }
+        QCoreApplication::processEvents();
+        if (xdg->m_configureTimer->isActive() || xdg->m_configureEvents.size() != 1
+            || xdg->m_configureEvents.last()->origin.kind == Window::GeometryRequestOrigin::Kind::Restoration) {
+            return;
+        }
+        client.shell->xdgSurface()->ack_configure(xdg->m_configureEvents.last()->serial);
+        Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+        answered = true;
+    });
+    connect(window, &Window::frameGeometryChanged, context.get(), [&]() {
+        if (!answered || second++) {
+            return;
+        }
+        const auto before = xdg->m_configureCommitGeneration;
+        for (int i = 0; i < 200 && xdg->m_configureCommitGeneration == before; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        applied = xdg->m_configureCommitGeneration != before && xdg->m_configureEvents.isEmpty();
+    });
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    context.reset();
+    QVERIFY2(answered, "the first loop did not send the release's configure before the restore request");
+    QVERIFY2(applied, "the second loop did not apply the client's answer during the dispatch");
+    QVERIFY(window->m_transientOwnership && window->m_transientOwnership->restoreAttempt);
+    const auto &attempt = *window->m_transientOwnership->restoreAttempt;
+    QVERIFY(attempt.publishedWithoutConfigure);
+    QVERIFY(window->transientRestoreRequestIsCurrent(window->m_transientOwnership->generation, attempt.sequence));
+    QVERIFY(attempt.settledConfigure != window->settledConfigureStamp());
+    QVERIFY2(exactFrame(window->frameGeometry(), f.floating), frameText(window->frameGeometry()).constData());
+    QVERIFY2(xdg->m_configureTimer->isActive(), "no configure of the live restoration is scheduled");
+    publishedRestoreStep(&f, "published");
+
+    QVERIFY(client.configure->wait());
+    while (client.configure->wait(200)) {
+    }
+    std::optional<quint32> restoreSerial;
+    int restorationConfigures = 0;
+    for (int i = 0; i < client.configure->count(); ++i) {
+        const quint32 serial = client.configure->at(i).at(0).toUInt();
+        for (const XdgSurfaceConfigure *event : std::as_const(xdg->m_configureEvents)) {
+            if (event->serial == serial && event->origin == window->m_geometryRequestOrigin) {
+                ++restorationConfigures;
+                restoreSerial = serial;
+                QCOMPARE(client.toplevelConfigure->at(i).at(0).value<QSize>(), f.floatingBuffer);
+            }
+        }
+    }
+    QCOMPARE(restorationConfigures, 1);
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    publishedRestoreStep(&f, "plain commit");
+    client.shell->xdgSurface()->ack_configure(*restoreSerial);
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    publishedRestoreStep(&f, "restore configure acknowledged and committed");
+    QVERIFY(!client.configure->wait(100));
+    const QByteArray failures = publishedRestoreFailures(f, 2);
+    QVERIFY2(failures.isEmpty(), failures.constData());
+}
+
+void TestXdgShellWindow::testRestoreCompletionNestedNativeCommit()
+{
+    // The restoration's own configure is acknowledged and committed; a callback of that commit
+    // dispatches a nested native commit (no new wire transaction), which carries the content and
+    // completes the restoration. The outer commit is obsolete from then on and completes nothing.
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1.0, 0.0));
+    QVERIFY(publishedRestoreAdmit(&f, true, 1));
+    auto *xdg = static_cast<XdgToplevelWindow *>(f.client.window);
+    Window *window = f.client.window;
+    auto &client = f.client;
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(window->m_transientOwnership->restoreAttempt->publishedWithoutConfigure);
+    QVERIFY(client.configure->wait());
+    const quint32 restoreSerial = client.configure->last().at(0).toUInt();
+    QCOMPARE(xdg->m_configureEvents.size(), 1);
+    XdgSurfaceConfigure *event = xdg->m_configureEvents.last();
+    QCOMPARE(event->serial, restoreSerial);
+    QCOMPARE(event->origin.kind, Window::GeometryRequestOrigin::Kind::Restoration);
+    // A different content scale, so the outer commit's setTargetScale calls back.
+    event->scale = 2.0;
+    publishedRestoreStep(&f, "published");
+
+    int calls = 0;
+    int completionsBeforeNested = -1;
+    int completionsAfterNested = -1;
+    quint64 outerGeneration = 0;
+    QPointer<Window> guard(window);
+    auto context = std::make_unique<QObject>();
+    connect(window, &Window::targetScaleChanged, context.get(), [&]() {
+        if (calls++) {
+            return;
+        }
+        outerGeneration = xdg->m_configureCommitGeneration;
+        completionsBeforeNested = f.emissions.count();
+        Q_EMIT window->surface()->committed();
+        completionsAfterNested = f.emissions.count();
+    });
+    client.shell->xdgSurface()->ack_configure(restoreSerial);
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    context.reset();
+    QVERIFY(guard);
+    QCOMPARE(calls, 1);
+    QCOMPARE(completionsBeforeNested, 0);
+    QCOMPARE(completionsAfterNested, 1);
+    QCOMPARE(xdg->m_configureCommitGeneration, outerGeneration + 1);
+    QVERIFY(!xdg->m_pendingContentState);
+    QVERIFY(!f.writer->ownsRestoringReservation(f.id, QString::number(f.generation)));
+    QVERIFY(!f.writer->ownsReservation(f.id, QString::number(f.generation)));
+    publishedRestoreStep(&f, "own configure committed, completed by the nested commit");
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    publishedRestoreStep(&f, "plain commit after it");
+    QVERIFY(guard);
+    const QByteArray failures = publishedRestoreFailures(f, 1);
+    QVERIFY2(failures.isEmpty(), failures.constData());
+}
+
 void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders_data()
 {
     QTest::addColumn<qreal>("titleBar");
@@ -17579,6 +17845,7 @@ void TestXdgShellWindow::testTransientConfigurePlacement()
         QVERIFY(Test::waylandSync());
         QVERIFY(!window->m_transientOwnership);
         QVERIFY(!writer.isReserved(id));
+        QVERIFY(!writer.ownsReservation(id, QString::number(owner)));
         QCOMPARE(window->frameGeometry(), original);
     }
     QPointer<Window> guard(window);

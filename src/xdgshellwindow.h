@@ -93,8 +93,8 @@ protected:
     void sendConfigure();
     quint64 configureCommitGeneration() const;
     bool configureCommitIsCurrent(quint64 generation) const;
-    quint64 appliedConfigureStamp() const override;
-    void scheduleTransientRestoreConfigure() override;
+    std::optional<quint64> settledConfigureStamp() const override;
+    void scheduleTransientRestoreConfigure(bool plainCommitCanComplete) override;
     std::shared_ptr<const XdgSurfaceContent> pendingContentState() const;
     // The committed frame as the requested geometry, once nothing is pending (6.8's rule) and only
     // under the Synchronize policy; false when that synchronization was refused or superseded.

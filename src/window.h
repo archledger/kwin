@@ -2172,10 +2172,11 @@ private:
         const QStringList activities;
         const bool normalizeMaximize;
         const bool normalizeFullScreen;
-        // A configure-less (published) restoration: a plain commit can complete it while the
-        // client has applied no configure since appliedConfigure was captured before dispatch.
+        // A configure-less (published) restoration: a plain commit can complete it only if it was
+        // published over settled content (settledConfigure, captured before dispatch) and the
+        // client has applied no configure since.
         bool publishedWithoutConfigure = false;
-        quint64 appliedConfigure = 0;
+        std::optional<quint64> settledConfigure;
         // The request returned current: set at requestTransientRestore's success exit, after its
         // last check. From then on the restoration is the client's to answer, and a provider
         // that retires no longer supersedes it (transientRestoreAttemptIsCurrent).
@@ -2296,10 +2297,12 @@ private:
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
-    // Changes each time the client's commit applies an acknowledged configure; 0 without one.
-    virtual quint64 appliedConfigureStamp() const;
-    // A published restoration's own configure, when no other will carry its origin. No callbacks.
-    virtual void scheduleTransientRestoreConfigure();
+    // Changes each time the client's commit applies an acknowledged configure; 0 without one, and
+    // none while an applied configure's content has not finished.
+    virtual std::optional<quint64> settledConfigureStamp() const;
+    // A published restoration's own configure, when no other will carry its origin and a plain
+    // commit cannot be relied on to complete it. No callbacks.
+    virtual void scheduleTransientRestoreConfigure(bool plainCommitCanComplete);
     bool transientRestoreRequestIsCurrent(quint64 generation, quint64 sequence) const;
     bool transientRestoreOperationIsCurrent(quint64 generation, quint64 sequence) const;
     bool transientRestoreClaimIsCurrent(const TransientRestoreClaim &claim) const;

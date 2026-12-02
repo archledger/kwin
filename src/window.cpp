@@ -5588,7 +5588,7 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
         if (normalized.outcome == AssignmentStepOutcome::AppliedCurrent && assignmentResultIsCurrent(normalized)
             && transientRestoreOperationIsCurrent(generation, sequence)) {
             m_transientOwnership->restoreAttempt->stage = TransientRestoreStage::Dispatching;
-            m_transientOwnership->restoreAttempt->appliedConfigure = appliedConfigureStamp();
+            m_transientOwnership->restoreAttempt->settledConfigure = settledConfigureStamp();
             request = requestMoveResizeGuarded(target, MoveResizeMode::MoveResize, *normalized.checkpoint, normalized.owned);
         } else {
             request.result = std::move(normalized);
@@ -5620,7 +5620,8 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
         // Current after the check above, which ran with the provider still deciding.
         m_transientOwnership->restoreAttempt->requestReturned = true;
         if (m_transientOwnership->restoreAttempt->publishedWithoutConfigure) {
-            scheduleTransientRestoreConfigure();
+            const auto &settled = m_transientOwnership->restoreAttempt->settledConfigure;
+            scheduleTransientRestoreConfigure(settled && settled == settledConfigureStamp());
         }
     }
     return request;
@@ -5660,12 +5661,14 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
         || !origin.geometryGeneration || origin.geometryGeneration != m_geometryRequestGeneration
         || origin != m_geometryRequestOrigin
         || !transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)) {
-        // A published restoration's boundary is also a plain commit of the content it was
-        // published over. Once the client applies any other configure, even an older one with a
-        // current origin, only the restoration's own configure can complete it.
+        // A published restoration's boundary is also a plain commit of the settled content it was
+        // published over. Published over content still being applied, or once the client applies
+        // any other configure (even an older one with a current origin), only the restoration's
+        // own configure can complete it.
+        const auto &settled = m_transientOwnership->restoreAttempt->settledConfigure;
         if (!m_transientOwnership->restoreAttempt->publishedWithoutConfigure
             || m_transientOwnership->restoreAttempt->stage != TransientRestoreStage::Returned
-            || m_transientOwnership->restoreAttempt->appliedConfigure != appliedConfigureStamp()
+            || !settled || settled != settledConfigureStamp()
             || !transientRestoreRequestIsCurrent(m_transientOwnership->generation, m_transientOwnership->restoreAttempt->sequence)) {
             return false;
         }
@@ -5694,12 +5697,12 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
     return true;
 }
 
-quint64 Window::appliedConfigureStamp() const
+std::optional<quint64> Window::settledConfigureStamp() const
 {
     return 0;
 }
 
-void Window::scheduleTransientRestoreConfigure()
+void Window::scheduleTransientRestoreConfigure(bool plainCommitCanComplete)
 {
 }
 

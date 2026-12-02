@@ -282,17 +282,23 @@ bool XdgSurfaceWindow::configureCommitIsCurrent(quint64 generation) const
     return !isDeleted() && generation == m_configureCommitGeneration;
 }
 
-quint64 XdgSurfaceWindow::appliedConfigureStamp() const
+std::optional<quint64> XdgSurfaceWindow::settledConfigureStamp() const
 {
+    // Until its commit finishes, an applied configure's content is unsettled, also when a nested
+    // commit carries it.
+    if (m_pendingContentState) {
+        return std::nullopt;
+    }
     return m_appliedConfigureStamp;
 }
 
-void XdgSurfaceWindow::scheduleTransientRestoreConfigure()
+void XdgSurfaceWindow::scheduleTransientRestoreConfigure(bool plainCommitCanComplete)
 {
     // The tile release's state configure is normally still scheduled and will carry the current
-    // origin. If it already left (an event loop ran during the claim) and older configures are
-    // outstanding, a client answering them would leave the restoration nothing to complete on.
-    if (m_configureTimer->isActive() || m_configureEvents.isEmpty()) {
+    // origin. If it already left (an event loop ran during the claim or the dispatch), the
+    // restoration needs its own when the client may still answer an outstanding older configure,
+    // or when a plain commit can no longer complete it.
+    if (m_configureTimer->isActive() || (plainCommitCanComplete && m_configureEvents.isEmpty())) {
         return;
     }
     for (const XdgSurfaceConfigure *event : std::as_const(m_configureEvents)) {
