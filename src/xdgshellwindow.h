@@ -93,6 +93,8 @@ protected:
     void sendConfigure();
     quint64 configureCommitGeneration() const;
     bool configureCommitIsCurrent(quint64 generation) const;
+    quint64 appliedConfigureStamp() const override;
+    void scheduleTransientRestoreConfigure() override;
     std::shared_ptr<const XdgSurfaceContent> pendingContentState() const;
     // The committed frame as the requested geometry, once nothing is pending (6.8's rule) and only
     // under the Synchronize policy; false when that synchronization was refused or superseded.
@@ -116,6 +118,8 @@ protected:
     std::optional<quint32> m_lastAcknowledgedConfigureSerial;
     // Synchronous commit dispatch identity; configure destruction may reenter this Window.
     quint64 m_configureCommitGeneration = 0;
+    // The commit generation that last adopted an acknowledged configure.
+    quint64 m_appliedConfigureStamp = 0;
     GeometryRequestOrigin m_lastContentOrigin;
     // Unfinished content interpretation only: no serial, bounds, gravity or tile authority.
     std::shared_ptr<const XdgSurfaceContent> m_pendingContentState;

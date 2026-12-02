@@ -1459,8 +1459,9 @@ public:
      * NT04's read-only state/completion contract. The state query reflects the native record
      * only - no protocol logging and no timeout participates - for the placement policy that
      * must leave a restoring window alone. A suppressed (cancelled) record still holds its
-     * window as pending; a configure-less published restoration is its own state awaiting the
-     * client's next commit. The completion signal fires exactly at the boundary with the
+     * window as pending; a position-only published restoration is its own state awaiting the
+     * client's next plain commit, or its own configure once the client applies an older one
+     * first. The completion signal fires exactly at the boundary with the
      * restored frame; cancellation, supersession and close never emit it.
      */
     enum class TransientRestorationState {
@@ -2171,8 +2172,10 @@ private:
         const QStringList activities;
         const bool normalizeMaximize;
         const bool normalizeFullScreen;
-        // A configure-less (published) restoration waits for the client's next plain commit.
+        // A configure-less (published) restoration: a plain commit can complete it while the
+        // client has applied no configure since appliedConfigure was captured before dispatch.
         bool publishedWithoutConfigure = false;
+        quint64 appliedConfigure = 0;
         // The request returned current: set at requestTransientRestore's success exit, after its
         // last check. From then on the restoration is the client's to answer, and a provider
         // that retires no longer supersedes it (transientRestoreAttemptIsCurrent).
@@ -2293,6 +2296,10 @@ private:
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
+    // Changes each time the client's commit applies an acknowledged configure; 0 without one.
+    virtual quint64 appliedConfigureStamp() const;
+    // A published restoration's own configure, when no other will carry its origin. No callbacks.
+    virtual void scheduleTransientRestoreConfigure();
     bool transientRestoreRequestIsCurrent(quint64 generation, quint64 sequence) const;
     bool transientRestoreOperationIsCurrent(quint64 generation, quint64 sequence) const;
     bool transientRestoreClaimIsCurrent(const TransientRestoreClaim &claim) const;

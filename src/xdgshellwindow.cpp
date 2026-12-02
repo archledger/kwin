@@ -213,6 +213,7 @@ void XdgSurfaceWindow::handleCommit()
             std::unique_ptr<XdgSurfaceConfigure> event(m_configureEvents.takeFirst());
             if (i == matchedIndex) {
                 m_lastAcknowledgedConfigure = std::move(event);
+                m_appliedConfigureStamp = generation;
             } else {
                 retired.push_back(std::move(event));
             }
@@ -279,6 +280,27 @@ quint64 XdgSurfaceWindow::configureCommitGeneration() const
 bool XdgSurfaceWindow::configureCommitIsCurrent(quint64 generation) const
 {
     return !isDeleted() && generation == m_configureCommitGeneration;
+}
+
+quint64 XdgSurfaceWindow::appliedConfigureStamp() const
+{
+    return m_appliedConfigureStamp;
+}
+
+void XdgSurfaceWindow::scheduleTransientRestoreConfigure()
+{
+    // The tile release's state configure is normally still scheduled and will carry the current
+    // origin. If it already left (an event loop ran during the claim) and older configures are
+    // outstanding, a client answering them would leave the restoration nothing to complete on.
+    if (m_configureTimer->isActive() || m_configureEvents.isEmpty()) {
+        return;
+    }
+    for (const XdgSurfaceConfigure *event : std::as_const(m_configureEvents)) {
+        if (event->origin == m_geometryRequestOrigin) {
+            return;
+        }
+    }
+    scheduleConfigure();
 }
 
 std::shared_ptr<const XdgSurfaceContent> XdgSurfaceWindow::pendingContentState() const
