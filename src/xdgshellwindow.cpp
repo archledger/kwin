@@ -1151,10 +1151,11 @@ RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
     if (floating.width() <= 0 || floating.height() <= 0 || scale <= 0) {
         return floating;
     }
-    // What a request for the frame publishes (dispatchMoveResize, then the commit): the size
-    // to the output's pixels, to the client's grid and back. The corner stays. Where even
-    // that is not reachable (the client's size limits) the frame is left as it is.
-    const QSizeF client = surface()->snappedSize(nextFrameSizeToClientSize(snapToPixels(floating.size(), scale)));
+    // What a request for the frame publishes (dispatchMoveResize, then the commit): the client
+    // size it asks for (requestedDeviceClientSize), to the client's grid and back. The corner
+    // stays. Where even that is not reachable (the client's size limits) the frame is left as
+    // it is.
+    const QSizeF client = surface()->snappedSize(requestedDeviceClientSize(floating.size(), scale));
     const RectF image(floating.topLeft(), nextClientSizeToFrameSize(snapToPixels(client, scale)));
     return isTransientRestoreFrameFeasible(image) ? image : floating;
 }
@@ -1197,17 +1198,17 @@ bool XdgToplevelWindow::isTransientRestoreFrameFeasible(const RectF &target) con
     if (!samePixels(constrainFrameSize(target.size()), target.size(), scale)) {
         return false;
     }
-    const auto snappedFrame = snapToPixels(target.size(), scale);
-    if (!samePixels(snappedFrame, target.size(), scale)) {
-        return false;
-    }
     // The size a configure can carry is on the client's own grid (whole logical pixels without
     // fractional-scale-v2), and the client size under this frame need not be on it: a title bar
     // snapped to the output's pixels leaves a fractional client height under a whole frame. The
-    // frame is reachable when the round trip lands on it - the size the client is asked for,
-    // snapped back to the output's pixels and decorated again - which is the path a geometry
-    // request takes (moveResizeInternal, then the commit's clientGeometry).
-    const auto client = surface()->snappedSize(nextFrameSizeToClientSize(snappedFrame));
+    // frame is reachable when the round trip lands on it - the client size a request for it asks
+    // for (requestedDeviceClientSize), snapped back to the output's pixels and decorated again -
+    // which is the path a geometry request takes (moveResizeInternal, then the commit's
+    // clientGeometry). The round trip alone decides. Under borders on the output's pixel grid it
+    // always lands on that grid, so a frame off the grid fails it as it failed the separate grid
+    // check this replaces; under borders off the grid every committed frame is off it too, and
+    // is reachable all the same.
+    const auto client = surface()->snappedSize(requestedDeviceClientSize(target.size(), scale));
     const auto roundTrip = nextClientSizeToFrameSize(snapToPixels(client, scale));
     return samePixels(roundTrip, target.size(), scale);
 }
