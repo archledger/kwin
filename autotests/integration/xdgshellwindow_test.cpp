@@ -417,6 +417,11 @@ private Q_SLOTS:
     void testTransientFloatingFrameOnAnotherScale();
     void testTransientTileFrameOnGridCharacterization_data();
     void testTransientTileFrameOnGridCharacterization();
+    void testTransientTileAxisPathsAgree_data();
+    void testTransientTileAxisPathsAgree();
+    void testTransientTileAxisExhaustion_data();
+    void testTransientTileAxisExhaustion();
+    void testTransientTileFrameExhaustion();
     void testXdgResizeOnGridCharacterization_data();
     void testXdgResizeOnGridCharacterization();
     void testXdgResizeOffGridClientFirst_data();
@@ -10893,6 +10898,20 @@ bool showOnGridClient(OnGridClient &client, qreal scale, const QMarginsF &border
     return client.window->nextTargetScale() == scale && client.window->clientSize() == QSizeF(size);
 }
 
+// The largest frame length a whole client length reaches inside a tile's length: the client on
+// the output's pixels plus the borders, in the order a frame is built, not more than a pixel's
+// noise over the tile. None where no client length of one or more fits.
+std::optional<qreal> largestClientImage(qreal tile, qreal leading, qreal trailing, qreal scale)
+{
+    for (int client = int(std::ceil(tile)) + 1; client >= 1; --client) {
+        const qreal image = snapToPixels(qreal(client), scale) + leading + trailing;
+        if (image <= tile || std::abs(image - tile) * scale < 1.0 / 1024) {
+            return image;
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 void TestXdgShellWindow::testConfigurelessRequestSynchronizesRequestedGeometry_data()
@@ -12319,6 +12338,92 @@ void TestXdgShellWindow::testTransientTileFrameOnGridCharacterization()
     QVERIFY2(exactFrame(frame, expected), frameText(frame).constData());
 }
 
+void TestXdgShellWindow::testTransientTileAxisPathsAgree_data()
+{
+    addOnGridTileFrameRows();
+}
+
+void TestXdgShellWindow::testTransientTileAxisPathsAgree()
+{
+    // The per-axis descent a window with an off-grid axis uses on its on-grid one repeats the
+    // two-axis loop a window on the grid uses: for every tile the loop fits, each axis is the
+    // loop's, exactly. A drift between the two fails here. The fit is a rectangle at the tile's
+    // corner, as transientTileFrame returns it.
+    QFETCH(qreal, scale);
+    QFETCH(QMarginsF, borders);
+    QFETCH(QRectF, tile);
+    QFETCH(QRectF, expected);
+    if (exactFrame(tile, expected)) {
+        // Taken as it is or refused; the loop gives no fit here.
+        return;
+    }
+    OnGridClient client;
+    QVERIFY(showOnGridClient(client, scale, borders));
+    const qreal clientScale = client.window->surface()->serverScale() * client.window->surface()->compositorToClientScale();
+    const auto width = XdgToplevelWindow::fitLegacyTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+    const auto height = XdgToplevelWindow::fitLegacyTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale);
+    QVERIFY(width.has_value());
+    QVERIFY(height.has_value());
+    const QRectF fit(RectF(tile.topLeft(), QSizeF(*width, *height)));
+    QVERIFY2(fit.width() == expected.width(), frameText(fit).constData());
+    QVERIFY2(fit.height() == expected.height(), frameText(fit).constData());
+}
+
+void TestXdgShellWindow::testTransientTileAxisExhaustion_data()
+{
+    QTest::addColumn<bool>("clientGrid");
+    QTest::addColumn<qreal>("tile");
+    QTest::addColumn<qreal>("leading");
+    QTest::addColumn<qreal>("trailing");
+    QTest::addColumn<qreal>("scale");
+    QTest::addColumn<qreal>("clientScale");
+    QTest::addColumn<bool>("fits");
+    QTest::addColumn<qreal>("expected");
+    // A tile no longer than the borders leaves no client of one or more.
+    QTest::newRow("client-grid-tile-below-borders") << true << 40.0 << 0.0 << 50.0 << 4.0 / 3.0 << 1.0 << false << 0.0;
+    QTest::newRow("legacy-tile-below-borders") << false << 40.0 << 0.0 << 50.25 << 4.0 / 3.0 << 1.0 << false << 0.0;
+    // The former edge of the device-pixel descent: the largest whole client's image, 841 on
+    // the output's pixels is 841.14 under a title bar of 50, where the descent fell 3.75 device
+    // pixels short of the tile.
+    const auto edge = largestClientImage(892, 0, 50, 1.75);
+    QVERIFY(edge.has_value());
+    QTest::newRow("client-grid-175-title-50") << true << 892.0 << 0.0 << 50.0 << 1.75 << 1.0 << true << *edge;
+    // A tile off the whole logical pixels (the facade's tiles are on them), 709.104 wide and
+    // 945.47 device pixels, under sides of a sixth at 133% (a third together, off the grid): a
+    // client of 709, 708.75 on the pixels, fits with its borders. The device-pixel descent asks
+    // for 708 from the tile's 945 device pixels; the client grid's steps reach 709.
+    const auto between = largestClientImage(709.104, 1.0 / 6.0, 1.0 / 6.0, 4.0 / 3.0);
+    QVERIFY(between.has_value());
+    QTest::newRow("client-grid-fractional-tile") << true << 709.104 << 1.0 / 6.0 << 1.0 / 6.0 << 4.0 / 3.0 << 1.0 << true << *between;
+    // A client grid 200 times finer than the output's pixels. The device-pixel descent counts
+    // device pixels and fits at once: 840.5 is 841 on the pixels, 891.5 under 50.5.
+    QTest::newRow("legacy-client-scale-200") << false << 892.0 << 0.0 << 50.5 << 1.0 << 200.0 << true << 891.5;
+    // The client-grid descent starts a device pixel and a client step above the client the
+    // tile asks for (842, 168601 steps of 1/200) and the best fit is 168299 steps: over 300
+    // steps down, past its budget capped at 64 + 4. Bounded, and a refusal.
+    QTest::newRow("client-grid-client-scale-200") << true << 892.0 << 0.0 << 50.5 << 1.0 << 200.0 << false << 0.0;
+}
+
+void TestXdgShellWindow::testTransientTileAxisExhaustion()
+{
+    // The two per-axis descents on their own: a fit when there is one inside their budget, none
+    // when the tile leaves no client or the budget runs out.
+    QFETCH(bool, clientGrid);
+    QFETCH(qreal, tile);
+    QFETCH(qreal, leading);
+    QFETCH(qreal, trailing);
+    QFETCH(qreal, scale);
+    QFETCH(qreal, clientScale);
+    QFETCH(bool, fits);
+    QFETCH(qreal, expected);
+    const auto fit = clientGrid ? XdgToplevelWindow::fitClientGridTransientAxis(tile, leading, trailing, scale, clientScale)
+                                : XdgToplevelWindow::fitLegacyTransientAxis(tile, leading, trailing, scale, clientScale);
+    QCOMPARE(fit.has_value(), fits);
+    if (fits) {
+        QVERIFY2(*fit == expected, QByteArray::number(*fit, 'g', 17).constData());
+    }
+}
+
 void TestXdgShellWindow::testXdgResizeOnGridCharacterization_data()
 {
     QTest::addColumn<qreal>("scale");
@@ -12534,11 +12639,10 @@ struct OffGridClient
     }
 };
 
-bool showOffGridClient(OffGridClient &client, qreal titleBar, int clientHeight, const QString &key)
+// The same client at another scale and position, under any borders.
+bool showOffGridClient(OffGridClient &client, qreal scale, const QMarginsF &borders, int clientHeight, const QString &key, const QPointF &position)
 {
-    const qreal scale = 4.0 / 3.0;
-    const bool decorated = titleBar > 0;
-    const QMarginsF borders(0, titleBar, 0, 0);
+    const bool decorated = !borders.isNull();
     Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}});
     workspace()->setActiveOutput(QPoint(100, 100));
     client.surface = Test::createSurface();
@@ -12579,7 +12683,7 @@ bool showOffGridClient(OffGridClient &client, qreal titleBar, int clientHeight, 
             return false;
         }
     }
-    client.window->move(QPointF(330, 156));
+    client.window->move(position);
     if (!client.answerAll()) {
         return false;
     }
@@ -12589,6 +12693,11 @@ bool showOffGridClient(OffGridClient &client, qreal titleBar, int clientHeight, 
         && exactFrame(client.window->moveResizeGeometry(), client.window->frameGeometry());
 }
 
+bool showOffGridClient(OffGridClient &client, qreal titleBar, int clientHeight, const QString &key)
+{
+    return showOffGridClient(client, 4.0 / 3.0, QMarginsF(0, titleBar, 0, 0), clientHeight, key, QPointF(330, 156));
+}
+
 } // namespace
 
 void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders_data()
@@ -12596,6 +12705,9 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders_data()
     QTest::addColumn<qreal>("titleBar");
     QTest::addColumn<QRectF>("relative");
     QTest::addColumn<int>("clientHeight");
+    QTest::addColumn<qreal>("scale");
+    QTest::addColumn<qreal>("sides");
+    QTest::addColumn<bool>("pinned");
     // At 133% a title bar of 50 is 66.67 device pixels, off the output's pixel grid, so every
     // frame the window commits is off that grid too; 50.25 (67) and none are on it.
     const std::array<std::pair<const char *, qreal>, 3> titleBars{{{"title-50", 50.0}, {"title-50.25", 50.25}, {"undecorated", 0.0}}};
@@ -12603,10 +12715,29 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders_data()
     for (const auto &[titleName, titleBar] : titleBars) {
         for (const auto &[tileName, relative] : tiles) {
             for (int clientHeight : {300, 301, 302}) {
-                QTest::addRow("%s-%s-%d", titleName, tileName, clientHeight) << titleBar << relative << clientHeight;
+                QTest::addRow("%s-%s-%d", titleName, tileName, clientHeight) << titleBar << relative << clientHeight << 4.0 / 3.0 << 0.0 << false;
             }
         }
     }
+    // Pinned fits: each axis of the managed frame is the largest whole client's image inside the
+    // tile, and an axis whose borders are on the grid is also the device-pixel descent's. Title
+    // bars of 50 and 31 at other scales (off the grid except 50 at 150%, 75 device pixels),
+    // the 175% column under 50 being the former 3.75-device-pixel edge of that descent.
+    const QRectF column(0, 0, 0.5, 1);
+    for (const auto &[scaleName, scale] : std::array<std::pair<const char *, qreal>, 4>{{{"125", 1.25}, {"150", 1.5}, {"175", 1.75}, {"225", 2.25}}}) {
+        for (qreal titleBar : {50.0, 31.0}) {
+            QTest::addRow("%s-title%d-column", scaleName, int(titleBar)) << titleBar << column << 300 << scale << 0.0 << true;
+        }
+    }
+    // Mixed axes at 133%: side borders of a third (two thirds of a device pixel together, off
+    // the grid) under a title bar of 50.25 (on it), and a title bar of 50 (off it) with no side
+    // borders or sides of 0.75 (two device pixels together, on it).
+    QTest::addRow("133-sides-third-title50.25-column") << 50.25 << column << 300 << 4.0 / 3.0 << 1.0 / 3.0 << true;
+    QTest::addRow("133-sides-third-title50.25-quarter") << 50.25 << QRectF(0, 0, 0.5, 0.5) << 300 << 4.0 / 3.0 << 1.0 / 3.0 << true;
+    QTest::addRow("133-title50-column") << 50.0 << column << 300 << 4.0 / 3.0 << 0.0 << true;
+    QTest::addRow("133-title50-quarter") << 50.0 << QRectF(0, 0, 0.5, 0.5) << 300 << 4.0 / 3.0 << 0.0 << true;
+    QTest::addRow("133-sides-0.75-title50-column") << 50.0 << column << 300 << 4.0 / 3.0 << 0.75 << true;
+    QTest::addRow("133-sides-0.75-title50-quarter") << 50.0 << QRectF(0, 0, 0.5, 0.5) << 300 << 4.0 / 3.0 << 0.75 << true;
 }
 
 void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders()
@@ -12618,6 +12749,9 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders()
     QFETCH(qreal, titleBar);
     QFETCH(QRectF, relative);
     QFETCH(int, clientHeight);
+    QFETCH(qreal, scale);
+    QFETCH(qreal, sides);
+    QFETCH(bool, pinned);
     const TilingFacade facade;
     QVERIFY(facade.api);
     QVERIFY(!facade.hasTree());
@@ -12631,10 +12765,13 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders()
     client.pending = [](Window *window) {
         return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
     };
-    QVERIFY(showOffGridClient(client, titleBar, clientHeight, key));
+    const QMarginsF borders(sides, titleBar, sides, 0);
+    // A corner on the output's pixels at every scale here.
+    const QPointF position = pinned ? QPointF(336, 156) : QPointF(330, 156);
+    QVERIFY(showOffGridClient(client, scale, borders, clientHeight, key, position));
     Window *window = client.window;
     const QRectF floating = window->frameGeometry();
-    QCOMPARE(floating.topLeft(), QPointF(330, 156));
+    QCOMPARE(floating.topLeft(), position);
 
     QObject provider;
     const QString token = facade.registerProvider(&provider);
@@ -12646,6 +12783,31 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders()
     const QVariantMap tree = facade.createTile(output, desktop, relative);
     QCOMPARE(tree.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Accepted));
     const QRectF tile = facade.masterWindowRect();
+    const QRectF managed(window->transientTileFrame(RectF(tile)));
+    if (pinned) {
+        const auto toplevel = static_cast<XdgToplevelWindow *>(window);
+        const qreal clientScale = window->surface()->serverScale() * window->surface()->compositorToClientScale();
+        const auto onGrid = [scale](qreal leading, qreal trailing) {
+            const qreal sum = leading + trailing;
+            return std::abs(snapToPixels(sum, scale) - sum) * scale < 1.0 / 1024;
+        };
+        const auto width = largestClientImage(tile.width(), borders.left(), borders.right(), scale);
+        const auto height = largestClientImage(tile.height(), borders.top(), borders.bottom(), scale);
+        QVERIFY(width.has_value());
+        QVERIFY(height.has_value());
+        const QRectF best(RectF(tile.topLeft(), QSizeF(*width, *height)));
+        QVERIFY2(exactFrame(managed, best), (frameText(managed) + " for " + frameText(best)).constData());
+        if (onGrid(borders.left(), borders.right())) {
+            const auto legacy = toplevel->fitLegacyTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+            QVERIFY(legacy.has_value());
+            QCOMPARE(QRectF(RectF(tile.topLeft(), QSizeF(*legacy, managed.height()))).width(), managed.width());
+        }
+        if (onGrid(borders.top(), borders.bottom())) {
+            const auto legacy = toplevel->fitLegacyTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale);
+            QVERIFY(legacy.has_value());
+            QCOMPARE(QRectF(RectF(tile.topLeft(), QSizeF(managed.width(), *legacy))).height(), managed.height());
+        }
+    }
     QCOMPARE(facade.admitTile(tree.value(QStringLiteral("generation")).toInt(), window, token), int(TransientTileController::Result::Accepted));
     QVERIFY(window->m_transientOwnership);
     QVERIFY(client.follow());
@@ -12655,6 +12817,10 @@ void TestXdgShellWindow::testTransientTilingFacadeOffGridBorders()
     QVERIFY(window->m_transientOwnership);
     QVERIFY2(exactFrame(window->moveResizeGeometry(), frame), frameText(window->moveResizeGeometry()).constData());
     QVERIFY2(window->isTransientTileFrame(RectF(frame), RectF(tile)), (frameText(frame) + " in " + frameText(tile)).constData());
+    if (pinned) {
+        QCOMPARE(frame.topLeft(), managed.topLeft());
+        QVERIFY2(sameSize(frame.size(), managed.size()), (frameText(frame) + " for " + frameText(managed)).constData());
+    }
 
     // The explicit untile or restore of a window that is not maximized: the decoration it
     // restores with is the one it has, and the floating frame is reachable under it.
@@ -12739,6 +12905,98 @@ void TestXdgShellWindow::testTransientOffGridSizeLimits()
         QVERIFY2(exactFrame(window->frameGeometry(), QRectF(4, 4, 714, 890.75)), frameText(window->frameGeometry()).constData());
         QVERIFY2(exactFrame(window->moveResizeGeometry(), window->frameGeometry()), frameText(window->moveResizeGeometry()).constData());
         return;
+    }
+    QVERIFY(!window->m_transientOwnership);
+    QVERIFY(!client.configure->wait(100));
+    QVERIFY2(exactFrame(window->frameGeometry(), floating), frameText(window->frameGeometry()).constData());
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), floating), frameText(window->moveResizeGeometry()).constData());
+}
+
+void TestXdgShellWindow::testTransientTileFrameExhaustion()
+{
+    // Under a title bar of 50 at 133% (off the output's pixel grid) a tile with no reachable
+    // fit on an axis is returned as it is, never a smaller frame in its corner: the raw tile is
+    // refused, and the window keeps its frame without a configure.
+    struct Case
+    {
+        const char *name;
+        QRectF relative;
+        QSize maximum;
+    };
+    const Case cases[] = {
+        // 39 high, under the title bar's 50: no client of one or more.
+        {"tile-below-the-borders", QRectF(0, 0, 0.5, 0.05), QSize()},
+        // 129 high: the largest client inside is under the minimum height of 120.
+        {"tile-below-the-minimum", QRectF(0, 0, 0.5, 0.15), QSize()},
+        // The column's fit, 714x890.75, is over a maximum of 420x400.
+        {"maximum-below-the-tile", QRectF(0, 0, 0.5, 1), QSize(420, 400)},
+    };
+    for (const Case &c : cases) {
+        const TilingFacade facade;
+        QVERIFY(facade.api);
+        QVERIFY(!facade.hasTree());
+        const auto releaseTree = qScopeGuard([&]() {
+            if (facade.hasTree()) {
+                facade.releaseTile(facade.generation());
+            }
+        });
+        const QString key = QStringLiteral("org.example.offgrid.exhaustion.") + QString::fromLatin1(c.name);
+        OffGridClient client;
+        client.pending = [](Window *window) {
+            return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
+        };
+        QVERIFY2(showOffGridClient(client, 50, 300, key), c.name);
+        Window *window = client.window;
+        if (c.maximum.isValid()) {
+            client.shell->set_max_size(c.maximum.width(), c.maximum.height());
+            client.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+            QVERIFY(Test::waylandSync());
+            QVERIFY(client.answerAll());
+            QCOMPARE(window->maxSize(), QSizeF(c.maximum));
+        }
+        const QRectF floating = window->frameGeometry();
+        QCOMPARE(floating.topLeft(), QPointF(330, 156));
+
+        QObject provider;
+        const QString token = facade.registerProvider(&provider);
+        QVERIFY(!token.isEmpty());
+        QVERIFY(facade.trackWindow(window));
+        QCOMPARE(facade.record(token, 1, window, scriptRecord(floating), 1), int(TransientPlacementWriter::Result::Accepted));
+        auto output = window->moveResizeOutput();
+        auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
+        const QVariantMap tree = facade.createTile(output, desktop, c.relative);
+        QCOMPARE(tree.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Accepted));
+        const QRectF tile = facade.masterWindowRect();
+        const QRectF managed(window->transientTileFrame(RectF(tile)));
+        QVERIFY2(exactFrame(managed, tile), (QByteArray(c.name) + ": " + frameText(managed) + " for " + frameText(tile)).constData());
+        client.configure->clear();
+        client.toplevelConfigure->clear();
+        QCOMPARE(facade.admitTile(tree.value(QStringLiteral("generation")).toInt(), window, token), int(TransientTileController::Result::Ineligible));
+        QVERIFY(!window->m_transientOwnership);
+        QVERIFY(!client.configure->wait(100));
+        QVERIFY2(exactFrame(window->frameGeometry(), floating), (QByteArray(c.name) + ": " + frameText(window->frameGeometry())).constData());
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), floating), (QByteArray(c.name) + ": " + frameText(window->moveResizeGeometry())).constData());
+    }
+
+    // A tile that is not a number of pixels: the facade never makes one, so the window is asked
+    // directly. The tile comes back as it is and cannot start a request.
+    OffGridClient client;
+    client.pending = [](Window *window) {
+        return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
+    };
+    QVERIFY(showOffGridClient(client, 50, 300, QStringLiteral("org.example.offgrid.exhaustion.nonfinite")));
+    Window *window = client.window;
+    const QRectF floating = window->frameGeometry();
+    client.configure->clear();
+    for (qreal width : {qQNaN(), qInf()}) {
+        const RectF tile(QPointF(4, 4), QSizeF(width, 892));
+        const RectF managed = window->transientTileFrame(tile);
+        QCOMPARE(managed.x(), tile.x());
+        QCOMPARE(managed.y(), tile.y());
+        QCOMPARE(managed.height(), tile.height());
+        QCOMPARE(std::isnan(managed.width()), std::isnan(width));
+        QCOMPARE(std::isinf(managed.width()), std::isinf(width));
+        QVERIFY(!window->canStartTransientTileRequest(managed));
     }
     QVERIFY(!window->m_transientOwnership);
     QVERIFY(!client.configure->wait(100));

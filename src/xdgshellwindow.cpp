@@ -1098,6 +1098,30 @@ RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
     if (tile.width() <= 0 || tile.height() <= 0 || scale <= 0 || clientScale <= 0) {
         return tile;
     }
+    // Under borders off the output's pixel grid on an axis (a title bar of 50 at 133% is 66.67
+    // device pixels) a request rounds the client first (requestedDeviceClientSize), and the
+    // device-pixel descent below can step over the largest client that fits: at 175% under 50 it
+    // falls 3.75 device pixels short, the whole of isTransientTileFrame's slack. Such an axis
+    // steps down the client's own grid instead; an axis on the grid keeps that descent, one axis
+    // at a time. An axis without a fit leaves the tile as it is, which is refused. A window on
+    // the grid on both axes takes the descent below, unchanged.
+    QMarginsF borders;
+    if (const auto decoration = nextDecoration()) {
+        borders = decoration->nextState()->borders();
+    }
+    const bool wideOnGrid = bordersOnPixelGrid(borders.left(), borders.right(), scale);
+    const bool tallOnGrid = bordersOnPixelGrid(borders.top(), borders.bottom(), scale);
+    if (!wideOnGrid || !tallOnGrid) {
+        const auto width = wideOnGrid ? fitLegacyTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale)
+                                      : fitClientGridTransientAxis(tile.width(), borders.left(), borders.right(), scale, clientScale);
+        const auto height = tallOnGrid ? fitLegacyTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale)
+                                       : fitClientGridTransientAxis(tile.height(), borders.top(), borders.bottom(), scale, clientScale);
+        if (!width || !height) {
+            return tile;
+        }
+        const RectF frame(tile.topLeft(), QSizeF(*width, *height));
+        return isTransientRestoreFrameFeasible(frame) ? frame : tile;
+    }
     // The size a request for the tile would publish is the tile's size taken to the output's
     // pixels, to the client's grid and back (dispatchMoveResize, then the commit), and each of
     // those roundings can go up: a 892-high tile at 133% under a 50.25 title bar asks the
@@ -1133,6 +1157,53 @@ RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
         }
     }
     return tile;
+}
+
+std::optional<qreal> XdgToplevelWindow::fitLegacyTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale)
+{
+    // One axis of the device-pixel descent in transientTileFrame, in the same budget and the
+    // same order of arithmetic: the frame length less the borders (QSizeF::shrunkBy), to the
+    // client's grid (SurfaceInterface::snappedSize), to the output's pixels and decorated again
+    // (QSizeF::grownBy). Every step of that loop works per axis, and it steps an axis only while
+    // that axis is over the tile, so an axis settles here where it settles there. Keep the two
+    // in step. A client of no length is no fit; that loop's frame for it is never feasible.
+    const int steps = int(std::min(std::ceil(scale / clientScale), 64.0)) + 2;
+    qreal length = std::round(tile * scale);
+    for (int step = 0; step <= steps && length > 0; ++step) {
+        const qreal client = std::round((length / scale - leading - trailing) * clientScale) / clientScale;
+        if (client <= 0) {
+            return std::nullopt;
+        }
+        const qreal image = snapToPixels(client, scale) + leading + trailing;
+        if (!(image > tile && !samePixels(image, tile, scale))) {
+            return image;
+        }
+        --length;
+    }
+    return std::nullopt;
+}
+
+std::optional<qreal> XdgToplevelWindow::fitClientGridTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale)
+{
+    // Whole steps of the client's grid down from just above the client the tile asks for (a
+    // device pixel and a step over it), each counted as an integer: a length stepped down by
+    // repeated subtraction drifts off that grid and decorates to a frame no commit gives. The
+    // start is about a device pixel and a step and a half over the best fit at most, which
+    // bounds the count; the cap makes an absurd ratio of the two scales a refusal, never a long loop.
+    const int steps = int(std::min(std::ceil(2 * clientScale / scale), 64.0)) + 4;
+    const qreal start = std::round((clientFirstDeviceLength(tile, leading, trailing, scale) + 1 / scale) * clientScale);
+    if (!std::isfinite(start) || std::abs(start) >= qreal(qint64(1) << 53)) {
+        return std::nullopt;
+    }
+    qint64 count = qint64(start) + 1;
+    for (int step = 0; step <= steps && count >= 1; ++step) {
+        const qreal image = snapToPixels(count / clientScale, scale) + leading + trailing;
+        if (!(image > tile && !samePixels(image, tile, scale))) {
+            return image;
+        }
+        --count;
+    }
+    return std::nullopt;
 }
 
 RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
