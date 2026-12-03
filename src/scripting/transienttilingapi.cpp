@@ -180,6 +180,28 @@ int TransientTilingApi::placeStackWindow(int generation, Window *window, const Q
     return static_cast<int>(controller->placeStackWindow(generation, window, cell, QUuid(providerToken)));
 }
 
+QVariantMap TransientTilingApi::resizeMasterWidth(int generation, Window *window, qreal relativeWidth,
+                                                  const QString &providerToken)
+{
+    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    if (!controller || generation <= 0) {
+        return {{QStringLiteral("result"), -1}};
+    }
+    // The reply is built from the returned value alone: the request's notifications may have
+    // ended the controller's tree, the window or the provider.
+    const auto reply = controller->setOwnedWidthForProvider(generation, window, relativeWidth, QUuid(providerToken));
+    QVariantMap out{{QStringLiteral("result"), static_cast<int>(reply.result)}};
+    if (reply.result == TransientTileController::Result::Accepted && reply.target) {
+        out.insert(QStringLiteral("target"), QVariantMap{
+                                                 {QStringLiteral("x"), reply.target->x()},
+                                                 {QStringLiteral("y"), reply.target->y()},
+                                                 {QStringLiteral("width"), reply.target->width()},
+                                                 {QStringLiteral("height"), reply.target->height()},
+                                             });
+    }
+    return out;
+}
+
 void TransientTilingApi::endTreeWhenVacated(TransientTileController *controller)
 {
     // The tree exists for its one window, and the tiler reads a native teardown from
