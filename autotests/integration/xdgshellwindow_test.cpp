@@ -56,6 +56,8 @@
 #include <QDBusPendingReply>
 #include <QDir>
 #include <QFile>
+#include <QJSEngine>
+#include <QJSValue>
 #include <QPointer>
 #include <QProcess>
 #include <QScopeGuard>
@@ -444,6 +446,11 @@ private Q_SLOTS:
     void testOwnedWidthInterruption();
     void testOwnedWidthRestore_data();
     void testOwnedWidthRestore();
+    void testTransientTilingFacadeOwnedWidth();
+    void testTransientTilingFacadeOwnedWidthRefusals();
+    void testTransientTilingFacadeOwnedWidthRetiredProvider();
+    void testTransientTilingFacadeOwnedWidthSuperseded_data();
+    void testTransientTilingFacadeOwnedWidthSuperseded();
     void testOffGridRestoreContextFinalState_data();
     void testOffGridRestoreContextFinalState();
     void testTransientTilingFacadeProviderKeepsRecording_data();
@@ -644,6 +651,7 @@ private:
     bool publishedRestoreShow(void *fixture, qreal scale, qreal titleBar);
     bool publishedRestoreAdmit(void *fixture, bool answerAdmission, quint64 providerRevision, const RectF &geometry = RectF(0, 0, 0.5, 0.5));
     void publishedRestoreStep(void *fixture, const QByteArray &label);
+    bool scriptWidthShow(void *fixture, const QString &key);
 };
 
 void TestXdgShellWindow::testXdgPopupReactive_data()
@@ -13945,6 +13953,507 @@ void TestXdgShellWindow::testOwnedWidthRestore()
     publishedRestoreStep(&f, "restore content committed");
     const auto failures = publishedRestoreFailures(f, completed);
     QVERIFY2(failures.isEmpty(), failures.constData());
+}
+
+namespace
+{
+
+// One resizeMasterWidth call as the placement script makes it: from a JavaScript engine, on the
+// facade that Workspace.transientTiling() returns, with the reply read back as script values.
+struct ScriptWidthReply
+{
+    bool callable = false;
+    QString error;
+    bool integerResult = false;
+    int result = TilingFacade::notCallable;
+    // The reply's own keys, sorted and joined with commas.
+    QString keys;
+    bool hasTarget = false;
+    QString targetKeys;
+    bool numericTarget = false;
+    QRectF target;
+};
+
+ScriptWidthReply scriptResizeMasterWidth(QObject *api, int generation, Window *window, qreal width, const QString &token)
+{
+    ScriptWidthReply reply;
+    QJSEngine engine;
+    // newQObject would otherwise give the engine ownership of the facade and the window.
+    QJSEngine::setObjectOwnership(api, QJSEngine::CppOwnership);
+    if (window) {
+        QJSEngine::setObjectOwnership(window, QJSEngine::CppOwnership);
+    }
+    const QJSValue call = engine.evaluate(QStringLiteral(R"((function (tiling, generation, window, width, token) {
+        if (typeof tiling.resizeMasterWidth !== "function")
+            return { callable: false };
+        const reply = tiling.resizeMasterWidth(generation, window, width, token);
+        const target = reply.target;
+        const present = target !== undefined && target !== null;
+        return {
+            callable: true,
+            integerResult: Number.isInteger(reply.result),
+            result: reply.result,
+            keys: Object.keys(reply).sort().join(","),
+            hasTarget: "target" in reply,
+            targetKeys: present ? Object.keys(target).sort().join(",") : "",
+            numericTarget: present && ["x", "y", "width", "height"].every(key => typeof target[key] === "number"),
+            x: present ? target.x : 0,
+            y: present ? target.y : 0,
+            width: present ? target.width : 0,
+            height: present ? target.height : 0
+        };
+    }))"));
+    const QJSValue out = call.call({engine.newQObject(api), generation, window ? engine.newQObject(window) : QJSValue(QJSValue::NullValue), width, token});
+    if (call.isError() || out.isError()) {
+        reply.error = call.isError() ? call.toString() : out.toString();
+        return reply;
+    }
+    reply.callable = out.property(QStringLiteral("callable")).toBool();
+    if (!reply.callable) {
+        reply.error = QStringLiteral("resizeMasterWidth is not a function of the facade");
+        return reply;
+    }
+    reply.integerResult = out.property(QStringLiteral("integerResult")).toBool();
+    reply.result = out.property(QStringLiteral("result")).toInt();
+    reply.keys = out.property(QStringLiteral("keys")).toString();
+    reply.hasTarget = out.property(QStringLiteral("hasTarget")).toBool();
+    reply.targetKeys = out.property(QStringLiteral("targetKeys")).toString();
+    reply.numericTarget = out.property(QStringLiteral("numericTarget")).toBool();
+    reply.target = QRectF(out.property(QStringLiteral("x")).toNumber(), out.property(QStringLiteral("y")).toNumber(),
+                          out.property(QStringLiteral("width")).toNumber(), out.property(QStringLiteral("height")).toNumber());
+    return reply;
+}
+
+QByteArray scriptReplyText(const ScriptWidthReply &reply)
+{
+    return "callable=" + QByteArray::number(reply.callable) + " error=" + reply.error.toUtf8() + " result=" + QByteArray::number(reply.result)
+        + " keys=" + reply.keys.toUtf8() + " targetKeys=" + reply.targetKeys.toUtf8() + " target=" + frameText(reply.target);
+}
+
+// The script's master: the OffGridClient at 133% under a title bar of 50, admitted through the
+// facade to the top-left quarter. The tile's window cell is 714x444 there and the managed frame
+// 714x443.75: the client's 394 is 525.33 device pixels, the largest whole client inside is 393.75.
+struct ScriptWidthFixture
+{
+    TilingFacade facade;
+    OffGridClient client;
+    std::unique_ptr<QObject> provider;
+    std::unique_ptr<QObject> context;
+    QString token;
+    int generation = 0;
+    QRectF floating;
+    QList<QPair<QRectF, QRectF>> completions;
+};
+
+} // namespace
+
+bool TestXdgShellWindow::scriptWidthShow(void *opaque, const QString &key)
+{
+    auto &f = *static_cast<ScriptWidthFixture *>(opaque);
+    using Result = TransientTileController::Result;
+    f.client.pending = [](Window *window) {
+        return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
+    };
+    if (!f.facade.api || f.facade.hasTree() || !showOffGridClient(f.client, 50, 300, key)) {
+        return false;
+    }
+    Window *window = f.client.window;
+    f.floating = window->frameGeometry();
+    f.provider = std::make_unique<QObject>();
+    f.token = f.facade.registerProvider(f.provider.get());
+    if (f.token.isEmpty() || !f.facade.trackWindow(window)
+        || f.facade.record(f.token, 1, window, scriptRecord(f.floating), 1) != int(TransientPlacementWriter::Result::Accepted)) {
+        return false;
+    }
+    auto output = window->moveResizeOutput();
+    const QVariantMap tree = f.facade.createTile(output, VirtualDesktopManager::self()->currentDesktop(output), QRectF(0, 0, 0.5, 0.5));
+    if (tree.value(QStringLiteral("result")).toInt() != int(Result::Accepted)) {
+        return false;
+    }
+    f.generation = tree.value(QStringLiteral("generation")).toInt();
+    f.client.configure->clear();
+    f.client.toplevelConfigure->clear();
+    if (f.facade.admitTile(f.generation, window, f.token) != int(Result::Accepted) || !f.client.answerAll()) {
+        return false;
+    }
+    f.context = std::make_unique<QObject>();
+    QObject::connect(window, &Window::transientRestorationCompleted, f.context.get(), [&f, window](const QRectF &restored) {
+        f.completions.append({restored, window->frameGeometry()});
+    });
+    return window->m_transientOwnership && window->m_transientOwnership->phase == Window::TransientOwnershipPhase::Owned
+        && exactFrame(f.facade.masterWindowRect(), QRectF(4, 4, 714, 444)) && exactFrame(window->frameGeometry(), QRectF(4, 4, 714, 443.75))
+        && exactFrame(window->moveResizeGeometry(), window->frameGeometry());
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeOwnedWidth()
+{
+    // The placement script widens its master through Workspace.transientTiling(), called from a
+    // JavaScript engine. The reply is the native result and, once accepted, the managed frame the
+    // request asked for: at 133% under a title bar of 50 not the tile's window cell, and not the
+    // client's frame until the client commits it.
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.ownedwidth")));
+    auto &client = f.client;
+    Window *window = client.window;
+    auto writer = workspace()->placementWriter();
+    const QUuid id = window->internalId();
+    const auto ownership = window->m_transientOwnership->generation;
+    const auto writerBefore = writer->snapshot();
+    const QRectF admitted = window->frameGeometry();
+    const auto request = window->geometryRequestGeneration();
+    const auto call = [&](qreal width) {
+        return scriptResizeMasterWidth(f.facade.api, f.generation, window, width, f.token);
+    };
+    const auto expectTarget = [&](const ScriptWidthReply &reply, const QRectF &target) {
+        QVERIFY2(reply.callable, scriptReplyText(reply).constData());
+        QVERIFY(reply.integerResult);
+        QCOMPARE(reply.result, int(Result::Accepted));
+        QCOMPARE(reply.keys, QStringLiteral("result,target"));
+        QCOMPARE(reply.targetKeys, QStringLiteral("height,width,x,y"));
+        QVERIFY(reply.numericTarget);
+        QVERIFY2(exactFrame(reply.target, target), scriptReplyText(reply).constData());
+    };
+    const auto expectNoTarget = [&](const ScriptWidthReply &reply, int result) {
+        QVERIFY2(reply.callable, scriptReplyText(reply).constData());
+        QVERIFY(reply.integerResult);
+        QCOMPARE(reply.result, result);
+        QCOMPARE(reply.keys, QStringLiteral("result"));
+        QVERIFY(!reply.hasTarget);
+    };
+
+    // The right edge: a 1432 cell, a 1431.75 frame (1909 device pixels for the client's 1432).
+    const QRectF wide(4, 4, 1431.75, 443.75);
+    expectTarget(call(1.0), wide);
+    QVERIFY2(exactFrame(f.facade.masterWindowRect(), QRectF(4, 4, 1432, 444)), frameText(f.facade.masterWindowRect()).constData());
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QVERIFY(exactFrame(window->m_transientOwnership->target, wide));
+    QVERIFY(exactFrame(window->moveResizeGeometry(), wide));
+    QVERIFY2(exactFrame(window->frameGeometry(), admitted), frameText(window->frameGeometry()).constData());
+    // While the client has not answered, a request is busy and starts nothing.
+    expectNoTarget(call(1.0), int(Result::Busy));
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+
+    // The configure, its acknowledgement and the matching content are three steps; the frame is
+    // the target only after the last.
+    QVERIFY(client.configure->wait());
+    QCOMPARE(client.configure->count(), 1);
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(1432, client.committed.height()));
+    client.shell->xdgSurface()->ack_configure(client.configure->last().at(0).toUInt());
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    QVERIFY(Test::waylandSync());
+    QVERIFY(client.pending(window));
+    QVERIFY2(exactFrame(window->frameGeometry(), admitted), frameText(window->frameGeometry()).constData());
+    client.committed.setWidth(1432);
+    Test::render(client.surface.get(), client.committed, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(!client.pending(window));
+    QVERIFY2(exactFrame(window->frameGeometry(), wide), frameText(window->frameGeometry()).constData());
+    QVERIFY(exactFrame(window->moveResizeGeometry(), wide));
+
+    // The same width again is inert, and still answers with the managed frame.
+    const auto update = window->m_geometryUpdateGeneration;
+    const auto continuation = window->m_placementContinuationRevision;
+    {
+        const QPointer<Tile> leaf = workspace()->transientTileController()->tile();
+        QVERIFY(leaf);
+        QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+        QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+        QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+        QSignalSpy frame(window, &Window::frameGeometryAboutToChange);
+        expectTarget(call(1.0), wide);
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty() && frame.isEmpty());
+    }
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QCOMPARE(window->m_geometryUpdateGeneration, update);
+    QCOMPARE(window->m_placementContinuationRevision, continuation);
+    QVERIFY(!client.configure->wait(30));
+
+    // A commit of another size is learned as the window's frame; the same width asked again is a
+    // new request for the same target.
+    expectTarget(call(0.5), admitted);
+    QCOMPARE(window->geometryRequestGeneration(), request + 2);
+    QVERIFY(client.configure->wait());
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(714, client.committed.height()));
+    client.shell->xdgSurface()->ack_configure(client.configure->last().at(0).toUInt());
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    client.committed.setWidth(600);
+    Test::render(client.surface.get(), client.committed, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(!client.pending(window));
+    const QRectF mismatch(4, 4, 600, 443.75);
+    QVERIFY2(exactFrame(window->frameGeometry(), mismatch), frameText(window->frameGeometry()).constData());
+    QVERIFY(exactFrame(window->moveResizeGeometry(), mismatch));
+    QVERIFY(exactFrame(window->m_transientOwnership->target, admitted));
+    QVERIFY(window->transientOwnershipIsCurrent(ownership));
+    expectTarget(call(0.5), admitted);
+    QCOMPARE(window->geometryRequestGeneration(), request + 3);
+    QVERIFY(client.configure->wait());
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(714, client.committed.height()));
+    QVERIFY(client.follow());
+    QVERIFY(!client.pending(window));
+    QVERIFY2(exactFrame(window->frameGeometry(), admitted), frameText(window->frameGeometry()).constData());
+
+    // The writer and the floating record are untouched throughout.
+    QCOMPARE(writer->snapshot().entries, writerBefore.entries);
+    QCOMPARE(writer->snapshot().mapRevision, writerBefore.mapRevision);
+    QCOMPARE(writer->snapshot().persistedRevision, writerBefore.persistedRevision);
+    QVERIFY(exactFrame(window->m_transientOwnership->floating, f.floating));
+    QVERIFY(writer->ownsReservation(id, QString::number(ownership)));
+    QVERIFY(f.completions.isEmpty());
+
+    // The explicit restore detaches the master before the client answers: busy for its own
+    // provider, refused for another, with no target either way.
+    QVERIFY(f.facade.restoreWindow(window));
+    QVERIFY(!window->tile());
+    QVERIFY(window->m_transientOwnership && window->m_transientOwnership->restoreAttempt);
+    const auto restoreRequest = window->geometryRequestGeneration();
+    expectNoTarget(call(0.75), int(Result::Busy));
+    for (const QString &token : {QUuid::createUuid().toString(), QStringLiteral("not-a-provider"), QString()}) {
+        expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 0.75, token), int(Result::Refused));
+    }
+    QCOMPARE(window->geometryRequestGeneration(), restoreRequest);
+    QVERIFY(client.answerAll());
+    QVERIFY2(exactFrame(window->frameGeometry(), f.floating), frameText(window->frameGeometry()).constData());
+    QVERIFY(exactFrame(window->moveResizeGeometry(), f.floating));
+    QCOMPARE(f.completions.count(), 1);
+    QVERIFY(exactFrame(f.completions.first().first, f.floating));
+    QVERIFY(exactFrame(f.completions.first().second, f.floating));
+    QVERIFY(!window->m_transientOwnership);
+    QVERIFY(!writer->isReserved(id));
+    QCOMPARE(writer->snapshot().entries, writerBefore.entries);
+    QCOMPARE(writer->snapshot().mapRevision, writerBefore.mapRevision);
+    QCOMPARE(writer->snapshot().persistedRevision, writerBefore.persistedRevision);
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthRefusals()
+{
+    // A request the native layer or the provider check refuses answers without a target and
+    // changes nothing: not the window, the tile, the writer or the client.
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.ownedwidth.refusals")));
+    auto &client = f.client;
+    Window *window = client.window;
+    auto writer = workspace()->placementWriter();
+    const QUuid id = window->internalId();
+    const auto ownership = window->m_transientOwnership->generation;
+    const QPointer<Tile> leaf = workspace()->transientTileController()->tile();
+    QVERIFY(leaf);
+    const auto relativeBefore = leaf->relativeGeometry();
+    const auto targetBefore = window->m_transientOwnership->target;
+    const auto writerBefore = writer->snapshot();
+    QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+    QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+    QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+
+    std::unique_ptr<KWayland::Client::Surface> stackSurface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> stackShell(Test::createXdgToplevelSurface(stackSurface.get()));
+    Window *stack = Test::renderAndWaitForShown(stackSurface.get(), QSize(300, 200), Qt::red);
+    QVERIFY(stack);
+    // The master's deactivation is a configure of its own.
+    QVERIFY(client.answerAll());
+    if (client.configure->wait(100)) {
+        QVERIFY(client.answerAll());
+    }
+    const auto stackRequest = stack->geometryRequestGeneration();
+
+    const auto refuse = [&](int reason, int generation, Window *target, qreal width, const QString &token) {
+        const auto request = window->geometryRequestGeneration();
+        const auto update = window->m_geometryUpdateGeneration;
+        const auto continuation = window->m_placementContinuationRevision;
+        const auto committed = window->frameGeometry();
+        const auto requested = window->moveResizeGeometry();
+        const auto reply = scriptResizeMasterWidth(f.facade.api, generation, target, width, token);
+        QVERIFY2(reply.callable, scriptReplyText(reply).constData());
+        QVERIFY(reply.integerResult);
+        QCOMPARE(reply.result, reason);
+        QCOMPARE(reply.keys, QStringLiteral("result"));
+        QVERIFY(!reply.hasTarget);
+        QCOMPARE(window->geometryRequestGeneration(), request);
+        QCOMPARE(window->m_geometryUpdateGeneration, update);
+        QCOMPARE(window->m_placementContinuationRevision, continuation);
+        QCOMPARE(stack->geometryRequestGeneration(), stackRequest);
+        QVERIFY(!client.pending(window));
+        QVERIFY(exactFrame(leaf->relativeGeometry(), relativeBefore));
+        QVERIFY(exactFrame(window->m_transientOwnership->target, targetBefore));
+        QVERIFY(exactFrame(window->frameGeometry(), committed));
+        QVERIFY(exactFrame(window->moveResizeGeometry(), requested));
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+        QVERIFY(writer->ownsReservation(id, QString::number(ownership)));
+        const auto after = writer->snapshot();
+        QCOMPARE(after.entries, writerBefore.entries);
+        QCOMPARE(after.mapRevision, writerBefore.mapRevision);
+        QCOMPARE(after.persistedRevision, writerBefore.persistedRevision);
+    };
+
+    const auto generation = f.generation;
+    // Credentials other than the master's own provider never resize it, nor learn its frame from
+    // the width it already has (0.5).
+    for (const qreal width : {1.0, 0.5}) {
+        for (const QString &token : {QUuid::createUuid().toString(), QStringLiteral("not-a-provider"), QString(), QUuid().toString()}) {
+            refuse(int(Result::Refused), generation, window, width, token);
+        }
+    }
+    // The token is the exact text registerProvider returned, not another spelling of the
+    // provider's identifier: none with text after the closing brace or without that brace (which
+    // Qt 6.11 QUuid reads as the identifier), and none without the braces, which QUuid documents
+    // as optional.
+    for (const qreal width : {1.0, 0.5}) {
+        refuse(int(Result::Refused), generation, window, width, f.token + QStringLiteral("x"));
+        refuse(int(Result::Refused), generation, window, width, f.token.chopped(1));
+        refuse(int(Result::Refused), generation, window, width, QUuid(f.token).toString(QUuid::WithoutBraces));
+    }
+    // The exact token at the width the master has: Accepted with its frame, and nothing changes.
+    {
+        const auto request = window->geometryRequestGeneration();
+        const auto update = window->m_geometryUpdateGeneration;
+        const auto continuation = window->m_placementContinuationRevision;
+        const auto noop = scriptResizeMasterWidth(f.facade.api, generation, window, 0.5, f.token);
+        QVERIFY2(noop.callable, scriptReplyText(noop).constData());
+        QCOMPARE(noop.result, int(Result::Accepted));
+        QCOMPARE(noop.keys, QStringLiteral("result,target"));
+        QVERIFY2(exactFrame(noop.target, targetBefore), scriptReplyText(noop).constData());
+        QCOMPARE(window->geometryRequestGeneration(), request);
+        QCOMPARE(window->m_geometryUpdateGeneration, update);
+        QCOMPARE(window->m_placementContinuationRevision, continuation);
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+    }
+    // The facade's own answer for a generation no tree has; a later one is the controller's.
+    refuse(-1, 0, window, 1.0, f.token);
+    refuse(-1, -1, window, 1.0, f.token);
+    refuse(int(Result::StaleGeneration), generation + 1, window, 1.0, f.token);
+    // The right provider does not make another window, or none, the master.
+    refuse(int(Result::Ineligible), generation, stack, 1.0, f.token);
+    refuse(int(Result::Ineligible), generation, nullptr, 1.0, f.token);
+    for (const qreal width : {std::numeric_limits<qreal>::quiet_NaN(), 1.5, 0.0}) {
+        refuse(int(Result::InvalidGeometry), generation, window, width, f.token);
+    }
+    QVERIFY(!client.configure->wait(30));
+
+    // The control: the master's provider, generation and window.
+    const auto request = window->geometryRequestGeneration();
+    const auto accepted = scriptResizeMasterWidth(f.facade.api, generation, window, 0.75, f.token);
+    QVERIFY2(accepted.callable, scriptReplyText(accepted).constData());
+    QCOMPARE(accepted.result, int(Result::Accepted));
+    QCOMPARE(accepted.keys, QStringLiteral("result,target"));
+    QVERIFY(accepted.numericTarget);
+    QVERIFY2(exactFrame(accepted.target, QRectF(4, 4, 1074, 443.75)), scriptReplyText(accepted).constData());
+    QVERIFY(exactFrame(window->m_transientOwnership->target, accepted.target));
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QCOMPARE(relative.count(), 1);
+    QVERIFY(client.configure->wait());
+    QVERIFY(client.follow());
+    QVERIFY(!client.pending(window));
+    QVERIFY2(exactFrame(window->frameGeometry(), accepted.target), frameText(window->frameGeometry()).constData());
+    QCOMPARE(stack->geometryRequestGeneration(), stackRequest);
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthRetiredProvider()
+{
+    // A provider that has gone no longer resizes the master it admitted: busy while its
+    // retirement is still queued, the tree's end once the retirement released the master.
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.ownedwidth.retired")));
+    auto &client = f.client;
+    Window *window = client.window;
+    const QRectF admitted = window->frameGeometry();
+    const auto request = window->geometryRequestGeneration();
+    const auto expectNoTarget = [&](const ScriptWidthReply &reply, int result) {
+        QVERIFY2(reply.callable, scriptReplyText(reply).constData());
+        QCOMPARE(reply.result, result);
+        QCOMPARE(reply.keys, QStringLiteral("result"));
+        QVERIFY(!reply.hasTarget);
+        QCOMPARE(window->geometryRequestGeneration(), request);
+        QVERIFY(exactFrame(window->frameGeometry(), admitted));
+        QVERIFY(exactFrame(window->moveResizeGeometry(), admitted));
+    };
+
+    f.provider.reset();
+    QVERIFY(window->m_transientOwnership && window->tile());
+    expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token), int(Result::Busy));
+    QTRY_VERIFY(!f.facade.hasTree());
+    QVERIFY(!window->tile());
+    expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token), int(Result::StaleGeneration));
+    // The release clears the requested tile, which schedules one configure of the window's
+    // states (XdgToplevelWindow::doSetQuickTileMode). It arrives whenever the configure timer
+    // fires, so it may already be here; it is the size the client has, not a resize.
+    QVERIFY(!client.configure->isEmpty() || client.configure->wait());
+    QCOMPARE(client.configure->count(), 1);
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), client.committed);
+    const QSize committed = client.committed;
+    QVERIFY(client.follow());
+    QCOMPARE(client.committed, committed);
+    expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token), int(Result::StaleGeneration));
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthSuperseded_data()
+{
+    QTest::addColumn<int>("interrupt");
+    QTest::newRow("tree-released-in-relative-notification") << 0;
+    QTest::newRow("ownership-revoked-before-dispatch") << 1;
+}
+
+void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthSuperseded()
+{
+    // A request that a synchronous notification overtakes answers superseded with no target,
+    // even when the tree it changed is gone by the time it returns.
+    QFETCH(int, interrupt);
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.ownedwidth.superseded.") + QString::fromLatin1(QTest::currentDataTag())));
+    Window *window = f.client.window;
+    const auto ownership = window->m_transientOwnership->generation;
+    const QPointer<Tile> leaf = workspace()->transientTileController()->tile();
+    QVERIFY(leaf);
+    const auto request = window->geometryRequestGeneration();
+    QObject callbacks;
+    int interceptions = 0;
+    if (interrupt == 0) {
+        connect(leaf, &Tile::relativeGeometryChanged, &callbacks, [&]() {
+            ++interceptions;
+            QCOMPARE(f.facade.releaseTile(f.generation), int(Result::Accepted));
+        }, Qt::SingleShotConnection);
+    } else {
+        connect(window, &Window::frameGeometryAboutToChange, &callbacks, [&]() {
+            ++interceptions;
+            window->revokeTransientOwnership(ownership);
+        }, Qt::SingleShotConnection);
+    }
+    const auto reply = scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token);
+    QVERIFY2(reply.callable, scriptReplyText(reply).constData());
+    QCOMPARE(interceptions, 1);
+    QCOMPARE(reply.result, int(Result::Superseded));
+    QCOMPARE(reply.keys, QStringLiteral("result"));
+    QVERIFY(!reply.hasTarget);
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QVERIFY(!window->transientOwnershipIsCurrent(ownership));
+    QVERIFY(!window->tile());
+    QCOMPARE(bool(leaf), interrupt != 0);
+    QCOMPARE(f.facade.hasTree(), interrupt != 0);
 }
 
 void TestXdgShellWindow::testRestoreCompletionPublishedLateOwnedConfigure_data()
