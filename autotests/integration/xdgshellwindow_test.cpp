@@ -436,6 +436,8 @@ private Q_SLOTS:
     void testOffGridMaximizeRestoreFinalState();
     void testOwnedWidth_data();
     void testOwnedWidth();
+    void testFixedBorderFullScreenExit_data();
+    void testFixedBorderFullScreenExit();
     void testOwnedWidthPreservesRelativeEdges();
     void testOwnedWidthRefusals_data();
     void testOwnedWidthRefusals();
@@ -12681,6 +12683,8 @@ struct OffGridClient
     // The borders the decoration keeps; a test may change them, and the decoration keeps the new
     // ones from then on. Unset: the decoration's own borders, adjusted as it likes.
     std::shared_ptr<QMarginsF> borders;
+    // The title the client sets before it is first shown; empty: none.
+    QString title;
 
     bool follow()
     {
@@ -12722,6 +12726,9 @@ bool showOffGridClientOn(OffGridClient &client, const QList<Test::OutputInfo> &o
     client.surface = Test::createSurface();
     client.shell = Test::createXdgToplevelSurface(client.surface.get(), Test::CreationSetup::CreateOnly);
     client.shell->set_app_id(key);
+    if (!client.title.isEmpty()) {
+        client.shell->set_title(client.title);
+    }
     client.shell->set_min_size(200, 120);
     if (decorated) {
         client.decoration = Test::createXdgToplevelDecorationV1(client.shell.get());
@@ -12832,6 +12839,8 @@ struct PublishedRestoreFixture
     QRectF floating;
     QSize floatingBuffer;
     QMap<QString, QRectF> entries;
+    // Decorated with the plugin's own borders instead of the title bar the fixture keeps.
+    bool pluginBorders = false;
     quint64 generation = 0;
     QList<QPair<QRectF, QRectF>> emissions;
     QList<RestoreStep> steps;
@@ -12878,7 +12887,8 @@ bool TestXdgShellWindow::publishedRestoreShow(void *opaque, qreal scale, qreal t
     };
     const bool decorated = titleBar > 0;
     if (!showOffGridClientOn(f.client, {Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = scale}}, scale, decorated,
-                             decorated ? std::optional<QMarginsF>(QMarginsF(0, titleBar, 0, 0)) : std::nullopt, 300, f.key, QPointF(330, 156))) {
+                             decorated && !f.pluginBorders ? std::optional<QMarginsF>(QMarginsF(0, titleBar, 0, 0)) : std::nullopt, 300, f.key,
+                             QPointF(330, 156))) {
         return false;
     }
     f.directory = std::make_unique<QTemporaryDir>();
@@ -12984,12 +12994,25 @@ void TestXdgShellWindow::testOwnedWidth_data()
     QTest::addColumn<qreal>("edgeWidth");
     QTest::addColumn<int>("mode");
     QTest::addColumn<bool>("offset");
-    QTest::newRow("100-maximize") << 1.0 << 0.0 << 1432.0 << 1 << false;
-    QTest::newRow("100-fullscreen") << 1.0 << 0.0 << 1432.0 << 2 << false;
-    QTest::newRow("100-offset-right-edge") << 1.0 << 0.0 << 1254.0 << 0 << true;
-    QTest::newRow("125") << 1.25 << 0.0 << 1432.0 << 0 << false;
-    QTest::newRow("133-title50.25") << 4.0 / 3.0 << 50.25 << 1431.75 << 0 << false;
-    QTest::newRow("133-title50") << 4.0 / 3.0 << 50.0 << 1431.75 << 0 << false;
+    // halfWidth: the last width is the half (a 714 cell) instead of the right edge, with
+    // edgeWidth the frame width it fits to.
+    QTest::addColumn<bool>("halfWidth");
+    QTest::newRow("100-maximize") << 1.0 << 0.0 << 1432.0 << 1 << false << false;
+    QTest::newRow("100-fullscreen") << 1.0 << 0.0 << 1432.0 << 2 << false << false;
+    QTest::newRow("100-offset-right-edge") << 1.0 << 0.0 << 1254.0 << 0 << true << false;
+    QTest::newRow("125") << 1.25 << 0.0 << 1432.0 << 0 << false << false;
+    QTest::newRow("133-title50.25") << 4.0 / 3.0 << 50.25 << 1431.75 << 0 << false << false;
+    QTest::newRow("133-title50") << 4.0 / 3.0 << 50.0 << 1431.75 << 0 << false << false;
+    // The mode exits at fractional scale: the managed frame is recomputed from the leaf, so it
+    // must land on the frame the owned width established. At 125% the 516 and 1432 cells are
+    // whole device pixels; the 714 cell fits to 712.8. Fullscreen drops the decoration and the
+    // one that returns has its own borders, not the title bar this fixture keeps, so fullscreen
+    // runs undecorated here, where the borders are the same before and after.
+    QTest::newRow("125-maximize") << 1.25 << 0.0 << 712.8 << 1 << false << true;
+    QTest::newRow("125-fullscreen") << 1.25 << 0.0 << 712.8 << 2 << false << true;
+    QTest::newRow("133-title50.25-maximize") << 4.0 / 3.0 << 50.25 << 1431.75 << 1 << false << false;
+    QTest::newRow("133-title50-maximize") << 4.0 / 3.0 << 50.0 << 1431.75 << 1 << false << false;
+    QTest::newRow("133-fullscreen") << 4.0 / 3.0 << 0.0 << 1431.75 << 2 << false << false;
 }
 
 void TestXdgShellWindow::testOwnedWidth()
@@ -12999,6 +13022,8 @@ void TestXdgShellWindow::testOwnedWidth()
     QFETCH(qreal, edgeWidth);
     QFETCH(int, mode);
     QFETCH(bool, offset);
+    QFETCH(bool, halfWidth);
+    QVERIFY(!offset || !halfWidth);
     using Result = TransientTileController::Result;
     PublishedRestoreFixture f;
     QVERIFY(publishedRestoreShow(&f, scale, titleBar));
@@ -13019,8 +13044,10 @@ void TestXdgShellWindow::testOwnedWidth()
 
     const qreal edge = 1 - start.x();
     const qreal narrowWidth = offset ? 518 : 516;
+    const qreal finalWidth = halfWidth ? 0.5 : edge;
+    const qreal finalCell = halfWidth ? 714.0 : (offset ? 1254.0 : 1432.0);
     for (const auto &[width, frameWidth, cellWidth] :
-         {std::tuple{0.3625, narrowWidth, narrowWidth}, std::tuple{edge, edgeWidth, offset ? 1254.0 : 1432.0}}) {
+         {std::tuple{0.3625, narrowWidth, narrowWidth}, std::tuple{finalWidth, edgeWidth, finalCell}}) {
         const auto before = window->geometryRequestGeneration();
         QCOMPARE(f.controller->setOwnedWidth(generation, window, width), Result::Accepted);
         QCOMPARE(window->geometryRequestGeneration(), before + 1);
@@ -13050,7 +13077,7 @@ void TestXdgShellWindow::testOwnedWidth()
         absolute.clear();
         geometry.clear();
 
-        if (width != edge) {
+        if (width != finalWidth) {
             const auto current = window->geometryRequestGeneration();
             const auto update = window->m_geometryUpdateGeneration;
             const auto continuation = window->m_placementContinuationRevision;
@@ -13064,7 +13091,7 @@ void TestXdgShellWindow::testOwnedWidth()
             QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
             QVERIFY(!client.configure->wait(30));
 
-            if (mode == 1) {
+            if (mode == 1 && scale == 1.0) {
                 std::unique_ptr<KWayland::Client::Surface> stackSurface(Test::createSurface());
                 std::unique_ptr<Test::XdgToplevel> stackShell(Test::createXdgToplevelSurface(stackSurface.get()));
                 auto stack = Test::renderAndWaitForShown(stackSurface.get(), QSize(300, 200), Qt::red);
@@ -13089,6 +13116,22 @@ void TestXdgShellWindow::testOwnedWidth()
     }
     const RectF resized = window->frameGeometry();
     if (mode != 0) {
+        const QSize resizedBuffer = client.committed;
+        const QRectF relativeBefore = leaf->relativeGeometry();
+        // The same ownership record, tile and reservation, with no restore under way.
+        const auto owned = [&]() {
+            return window->m_transientOwnership && window->m_transientOwnership->generation == f.generation
+                && !window->m_transientOwnership->restoreAttempt && window->tile() == leaf && window->requestedTile() == leaf
+                && f.writer->ownsReservation(f.id, QString::number(f.generation));
+        };
+        const auto ownerText = [&]() {
+            const auto &record = window->m_transientOwnership;
+            return QByteArray("record=") + QByteArray::number(bool(record))
+                + (record ? " generation=" + QByteArray::number(record->generation) + " restoreAttempt=" + QByteArray::number(bool(record->restoreAttempt))
+                          : QByteArray())
+                + " tile=" + QByteArray::number(window->tile() == leaf) + " requestedTile=" + QByteArray::number(window->requestedTile() == leaf)
+                + " reservation=" + QByteArray::number(f.writer->ownsReservation(f.id, QString::number(f.generation)));
+        };
         if (mode == 1) {
             window->maximize(MaximizeFull);
         } else {
@@ -13096,6 +13139,12 @@ void TestXdgShellWindow::testOwnedWidth()
         }
         QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.5), Result::Busy);
         QVERIFY(client.answerAll());
+        QCOMPARE(window->requestedMaximizeMode(), mode == 1 ? MaximizeFull : MaximizeRestore);
+        QCOMPARE(window->maximizeMode(), mode == 1 ? MaximizeFull : MaximizeRestore);
+        QCOMPARE(window->isRequestedFullScreen(), mode == 2);
+        QCOMPARE(window->isFullScreen(), mode == 2);
+        QVERIFY2(!exactFrame(window->frameGeometry(), resized), frameText(window->frameGeometry()).constData());
+        QVERIFY2(owned(), ownerText().constData());
         QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.5), Result::Busy);
         if (mode == 1) {
             window->maximize(MaximizeRestore);
@@ -13103,13 +13152,368 @@ void TestXdgShellWindow::testOwnedWidth()
             window->setFullScreen(false);
         }
         QVERIFY(client.answerAll());
+        QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+        QVERIFY(!window->isRequestedFullScreen());
+        QVERIFY(!window->isFullScreen());
+        QCOMPARE(window->isDecorated(), titleBar > 0);
+        if (titleBar > 0) {
+            QVERIFY(window->nextDecoration());
+            QCOMPARE(window->nextDecoration()->nextState()->borders(), QMarginsF(0, titleBar, 0, 0));
+        }
+        // A release into the legacy path fails here, even one that left the same frame.
+        QVERIFY2(owned(), ownerText().constData());
         QVERIFY2(exactFrame(window->frameGeometry(), resized), frameText(window->frameGeometry()).constData());
-        QVERIFY(exactFrame(window->transientTileFrame(leaf->windowGeometry()), resized));
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), resized), frameText(window->moveResizeGeometry()).constData());
+        QVERIFY2(exactFrame(window->m_transientOwnership->target, resized), frameText(window->m_transientOwnership->target).constData());
+        QCOMPARE(client.committed, resizedBuffer);
+        QVERIFY(exactFrame(leaf->relativeGeometry(), relativeBefore));
+        QVERIFY2(exactFrame(window->transientTileFrame(leaf->windowGeometry()), resized),
+                 frameText(window->transientTileFrame(leaf->windowGeometry())).constData());
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+
+        // The same width again, after the exit, is inert.
+        const auto current = window->geometryRequestGeneration();
+        const auto update = window->m_geometryUpdateGeneration;
+        const auto continuation = window->m_placementContinuationRevision;
+        QVERIFY(client.configure->isEmpty());
+        QVERIFY(client.toplevelConfigure->isEmpty());
+        QCOMPARE(f.writer->snapshot().entries, writer.entries);
+        QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
+        QCOMPARE(f.writer->snapshot().persistedRevision, writer.persistedRevision);
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, finalWidth), Result::Accepted);
+        QCOMPARE(window->geometryRequestGeneration(), current);
+        QCOMPARE(window->m_geometryUpdateGeneration, update);
+        QCOMPARE(window->m_placementContinuationRevision, continuation);
+        QVERIFY(exactFrame(leaf->relativeGeometry(), relativeBefore));
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+        QVERIFY(!client.configure->wait(30));
+        QVERIFY2(owned(), ownerText().constData());
+        QCOMPARE(f.writer->snapshot().entries, writer.entries);
+        QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
+        QCOMPARE(f.writer->snapshot().persistedRevision, writer.persistedRevision);
     }
     QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
     QVERIFY(client.answerAll());
     QVERIFY(exactFrame(window->frameGeometry(), f.floating));
+    QVERIFY(exactFrame(window->moveResizeGeometry(), f.floating));
     QCOMPARE(f.emissions.count(), 1);
+    QVERIFY(exactFrame(f.emissions.first().first, f.floating));
+    QVERIFY(!window->m_transientOwnership);
+    QVERIFY(!f.writer->isReserved(f.id));
+    QCOMPARE(f.writer->snapshot().entries, writer.entries);
+    QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
+    QCOMPARE(f.writer->snapshot().persistedRevision, writer.persistedRevision);
+}
+
+void TestXdgShellWindow::testFixedBorderFullScreenExit_data()
+{
+    QTest::addColumn<int>("cellHeight");
+    QTest::addColumn<bool>("resize");
+    QTest::addColumn<qreal>("titleBar");
+    QTest::addColumn<int>("variant");
+    // A title bar of 50 at 133% (66.67 device pixels) fits both cells to 443.75. Without the
+    // decoration, as while fullscreen, the 444 cell fits to 444 and the 445 cell to 444.75. One
+    // of 50.25 (67 device pixels) fits the 444 cell to 444 either way.
+    // resize: admitted at half width, then narrowed and widened to the whole width by the owned
+    // width; otherwise admitted to the whole width directly.
+    // variant 0: the ordinary toggle; 1: the exit while the entry's configure is unanswered;
+    // 2: the returning borders change once the exit's request is staged; 3: a client maximum
+    // height of 400, set while fullscreen, that the cell fits only under the returning decoration.
+    QTest::newRow("cell444-resized") << 444 << true << 50.0 << 0;
+    QTest::newRow("cell444-direct") << 444 << false << 50.0 << 0;
+    QTest::newRow("cell445-resized") << 445 << true << 50.0 << 0;
+    QTest::newRow("cell445-direct") << 445 << false << 50.0 << 0;
+    QTest::newRow("cell444-title50.25-resized") << 444 << true << 50.25 << 0;
+    QTest::newRow("cell445-entry-pending") << 445 << false << 50.0 << 1;
+    QTest::newRow("cell445-borders-change") << 445 << false << 50.0 << 2;
+    QTest::newRow("cell445-maximum-height") << 445 << false << 50.0 << 3;
+}
+
+void TestXdgShellWindow::testFixedBorderFullScreenExit()
+{
+    // An owned window at 133% under a decoration plugin that sets the same title bar on every
+    // decoration it creates, as a theme does: fullscreen drops the decoration and the one that
+    // returns has the borders of the one before. The exit returns to the frame before the mode,
+    // with the same ownership, and the window is then left exactly as a tiled one.
+    QFETCH(int, cellHeight);
+    QFETCH(bool, resize);
+    QFETCH(qreal, titleBar);
+    QFETCH(int, variant);
+    using Result = TransientTileController::Result;
+    const QMarginsF borders(0, titleBar, 0, 0);
+    const QString fakeClass = QStringLiteral("FakeDecoWithShadows");
+    const auto libraryPaths = QCoreApplication::libraryPaths();
+    KConfigGroup config = kwinApp()->config()->group(QStringLiteral("org.kde.kdecoration2"));
+    const bool hadLibrary = config.hasKey("library");
+    const QString savedLibrary = config.readEntry("library", QString());
+    const auto teardown = qScopeGuard([&]() {
+        if (hadLibrary) {
+            config.writeEntry("library", savedLibrary);
+        } else {
+            config.deleteEntry("library");
+        }
+        Q_EMIT workspace()->configChanged();
+        QCoreApplication::setLibraryPaths(libraryPaths);
+    });
+    QCoreApplication::addLibraryPath(QCoreApplication::applicationDirPath() + QStringLiteral("/fakes"));
+    config.writeEntry("library", QStringLiteral("fakedecoshadows"));
+    Q_EMIT workspace()->configChanged();
+    const auto className = [](KDecoration3::Decoration *decoration) {
+        return decoration ? QString::fromLatin1(decoration->metaObject()->className()) : QString();
+    };
+
+    PublishedRestoreFixture f;
+    f.pluginBorders = true;
+    f.client.title = QStringLiteral("kwin-test-top-border=") + QString::number(titleBar);
+    QVERIFY(publishedRestoreShow(&f, 4.0 / 3.0, titleBar));
+    auto &client = f.client;
+    Window *window = client.window;
+    auto *toplevel = static_cast<XdgToplevelWindow *>(window);
+    const QPointer<KDecoration3::Decoration> initialDecoration = window->nextDecoration();
+    QCOMPARE(className(initialDecoration), fakeClass);
+    QCOMPARE(initialDecoration->nextState()->borders(), borders);
+    QVERIFY(window->decoration());
+    QCOMPARE(window->decoration()->borders(), borders);
+
+    // The leaf is the cell and the tile padding (4 above, 2 below) high: 451 of 900 for 445.
+    const qreal relativeHeight = (cellHeight + 6) / 900.0;
+    const RectF fullLeaf(0, 0, 1, relativeHeight);
+    QVERIFY(publishedRestoreAdmit(&f, true, 1, resize ? RectF(0, 0, 0.5, relativeHeight) : fullLeaf));
+    Tile *leaf = f.controller->tile();
+    const auto generation = f.controller->generation();
+    if (resize) {
+        for (const auto &[width, clientWidth] : {std::pair{0.3625, 516}, std::pair{1.0, 1432}}) {
+            const auto request = window->geometryRequestGeneration();
+            QCOMPARE(f.controller->setOwnedWidth(generation, window, width), Result::Accepted);
+            QCOMPARE(window->geometryRequestGeneration(), request + 1);
+            QVERIFY(client.configure->wait());
+            QVERIFY(client.follow());
+            QCOMPARE(client.committed.width(), clientWidth);
+            QVERIFY(!client.pending(window));
+        }
+    }
+    const RectF expected = window->frameGeometry();
+    const QSize preModeBuffer = client.committed;
+    const auto writer = f.writer->snapshot();
+    const auto owns = [&]() {
+        return window->m_transientOwnership && window->m_transientOwnership->phase == Window::TransientOwnershipPhase::Owned
+            && window->m_transientOwnership->generation == f.generation && !window->m_transientOwnership->restoreAttempt
+            && window->tile() == leaf && window->requestedTile() == leaf && f.writer->ownsReservation(f.id, QString::number(f.generation));
+    };
+    const auto describe = [&](const char *phase) {
+        const auto &owner = window->m_transientOwnership;
+        const auto snapshot = f.writer->snapshot();
+        return QByteArray(phase) + ": requestedFullScreen=" + QByteArray::number(window->isRequestedFullScreen())
+            + " fullScreen=" + QByteArray::number(window->isFullScreen()) + " nextDecoration=" + className(window->nextDecoration()).toLatin1()
+            + " nextBorders=" + (window->nextDecoration() ? QByteArray::number(window->nextDecoration()->nextState()->borders().top()) : QByteArray("none"))
+            + " wireBorders=" + (toplevel->m_nextDecorationState ? QByteArray::number(toplevel->m_nextDecorationState->borders().top()) : QByteArray("none"))
+            + " appliedBorders=" + (window->decoration() ? QByteArray::number(window->decoration()->borders().top()) : QByteArray("none"))
+            + " frame=" + frameText(window->frameGeometry()) + " moveResize=" + frameText(window->moveResizeGeometry())
+            + " fit=" + frameText(window->transientTileFrame(leaf->windowGeometry())) + " target=" + (owner ? frameText(owner->target) : QByteArray("none"))
+            + " owned=" + QByteArray::number(owns()) + " reserved=" + QByteArray::number(f.writer->isReserved(f.id))
+            + " writerEntriesEqual=" + QByteArray::number(snapshot.entries == writer.entries) + " writerMap=" + QByteArray::number(snapshot.mapRevision)
+            + " writerPersisted=" + QByteArray::number(snapshot.persistedRevision) + " completions=" + QByteArray::number(f.emissions.count())
+            + " buffer=" + QByteArray::number(client.committed.width()) + "x" + QByteArray::number(client.committed.height())
+            + " cell=" + frameText(leaf->windowGeometry()) + " request=" + QByteArray::number(window->geometryRequestGeneration());
+    };
+    const auto writerUnchanged = [&]() {
+        const auto snapshot = f.writer->snapshot();
+        return snapshot.entries == writer.entries && snapshot.mapRevision == writer.mapRevision && snapshot.persistedRevision == writer.persistedRevision
+            && snapshot.providerRevision == writer.providerRevision && snapshot.dirty == writer.dirty;
+    };
+    qInfo().noquote() << describe("before");
+    QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
+    QVERIFY2(exactFrame(leaf->windowGeometry(), RectF(4, 4, 1432, cellHeight)), frameText(leaf->windowGeometry()).constData());
+    QVERIFY2(exactFrame(expected, RectF(4, 4, 1431.75, titleBar == 50 ? 443.75 : 444)), frameText(expected).constData());
+    QVERIFY(owns());
+    QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+    QVERIFY(exactFrame(window->moveResizeGeometry(), expected));
+    QCOMPARE(preModeBuffer, QSize(1432, 394));
+    QVERIFY(!client.pending(window));
+
+    // Entry.
+    QVERIFY(client.configure->isEmpty());
+    window->setFullScreen(true);
+    qInfo().noquote() << describe("entry requested");
+    QVERIFY(window->isRequestedFullScreen());
+    QVERIFY(!window->isFullScreen());
+    QVERIFY(!window->nextDecoration());
+    QVERIFY(client.configure->wait());
+    const auto entrySerial = client.configure->last().at(0).toUInt();
+    const auto entrySize = client.toplevelConfigure->last().at(0).value<QSize>();
+    const auto entryStates = client.toplevelConfigure->last().at(1).value<Test::XdgToplevel::States>();
+    qInfo() << "entry configure serial" << entrySerial << "size" << entrySize << "states" << entryStates;
+    QCOMPARE(entrySize, QSize(1440, 900));
+    QVERIFY(entryStates.testFlag(Test::XdgToplevel::State::Fullscreen));
+    if (variant != 1) {
+        if (variant == 3) {
+            client.shell->set_max_size(0, 400);
+        }
+        QVERIFY(client.follow());
+        QVERIFY(client.answerAll());
+        qInfo().noquote() << describe("entry committed");
+        QVERIFY(window->isFullScreen());
+        QVERIFY(!window->nextDecoration());
+        QVERIFY(!window->decoration());
+        QVERIFY(exactFrame(window->frameGeometry(), RectF(0, 0, 1440, 900)));
+        if (variant == 3) {
+            QCOMPARE(window->maxSize().height(), 400.0);
+            // While fullscreen the cell has no fit under that height: the tile itself is returned.
+            QVERIFY(exactFrame(window->transientTileFrame(leaf->windowGeometry()), leaf->windowGeometry()));
+        }
+    }
+    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+    QVERIFY2(owns(), describe("entry owner").constData());
+    QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+    QVERIFY(f.emissions.isEmpty());
+    QVERIFY(writerUnchanged());
+
+    // Exit.
+    QSignalSpy requested(window, &Window::requestedGeometryChanged);
+    const auto requestBefore = window->geometryRequestGeneration();
+    int aboutToChange = 0;
+    auto hook = std::make_unique<QObject>();
+    if (variant == 2) {
+        // Changes the returning borders, plugin and wire state alike, inside the exit's request.
+        connect(window, &Window::frameGeometryAboutToChange, hook.get(), [&]() {
+            if (aboutToChange++ == 0 && window->nextDecoration()) {
+                auto changed = window->nextDecoration()->nextState();
+                changed->setBorders(QMarginsF(0, titleBar + 1, 0, 0));
+                Q_EMIT window->nextDecoration()->nextStateChanged(changed);
+            }
+        });
+    }
+    window->setFullScreen(false);
+    hook.reset();
+    const RectF exitRequested = window->moveResizeGeometry();
+    qInfo().noquote() << describe("exit requested");
+    QVERIFY(!window->isRequestedFullScreen());
+    const QPointer<KDecoration3::Decoration> returnedDecoration = window->nextDecoration();
+    QCOMPARE(className(returnedDecoration), fakeClass);
+    QVERIFY(returnedDecoration != initialDecoration);
+    if (variant != 1) {
+        QVERIFY(!initialDecoration);
+        QVERIFY(!window->decoration());
+        QVERIFY(exactFrame(window->frameGeometry(), RectF(0, 0, 1440, 900)));
+    }
+
+    if (variant == 2) {
+        // The callback ran inside the request and changed the basis; the old size check still
+        // passes. The state write stands and the staged target is not rolled back; nothing else
+        // is requested or notified, and the ownership stays.
+        const QMarginsF changed(0, titleBar + 1, 0, 0);
+        QCOMPARE(aboutToChange, 1);
+        QCOMPARE(returnedDecoration->nextState()->borders(), changed);
+        QVERIFY(toplevel->m_nextDecorationState);
+        QCOMPARE(toplevel->m_nextDecorationState->borders(), changed);
+        // The old size check, the client's limits on the undecorated fit, still passes.
+        QCOMPARE(window->constrainFrameSize(QSizeF(1431.75, 444.75)), QSizeF(1431.75, 444.75));
+        QVERIFY2(exactFrame(exitRequested, expected), describe("staged").constData());
+        QCOMPARE(window->geometryRequestGeneration(), requestBefore + 1);
+        QVERIFY(requested.isEmpty());
+        QVERIFY(window->isFullScreen());
+        QVERIFY2(owns(), describe("stopped owner").constData());
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        // The state configure the stop leaves scheduled is not answered here.
+        return;
+    }
+    if (variant == 3) {
+        // The undecorated fit refuses the cell under the client's maximum height, so the exit takes
+        // the legacy path and releases, as before, though the recorded frame would fit under the
+        // returning decoration. It returns to the restore field, here the frame before the mode.
+        QVERIFY(!owns());
+        QVERIFY(window->m_transientOwnership);
+        QCOMPARE(window->m_transientOwnership->phase, Window::TransientOwnershipPhase::Restoring);
+        QCOMPARE(window->m_transientOwnership->generation, f.generation);
+        QVERIFY(!window->tile());
+        QVERIFY(!window->requestedTile());
+        QVERIFY(f.writer->ownsRestoringReservation(f.id, QString::number(f.generation)));
+        QVERIFY(exactFrame(window->fullscreenGeometryRestore(), expected));
+        QVERIFY2(exactFrame(exitRequested, expected), frameText(exitRequested).constData());
+        QVERIFY(client.configure->wait());
+        QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), preModeBuffer);
+        QVERIFY(client.follow());
+        QVERIFY(client.answerAll());
+        qInfo().noquote() << describe("legacy exit committed");
+        QVERIFY(!window->isFullScreen());
+        QCOMPARE(window->decoration()->borders(), borders);
+        QVERIFY(exactFrame(window->frameGeometry(), expected));
+        QVERIFY(exactFrame(window->transientTileFrame(leaf->windowGeometry()), expected));
+        QCOMPARE(window->m_transientOwnership->phase, Window::TransientOwnershipPhase::Restoring);
+        QVERIFY(!window->tile());
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        return;
+    }
+
+    QSize exitSize;
+    if (variant == 1) {
+        // The entry was never acknowledged, so the client still shows the tiled content: the
+        // exit's size is the one it has, published at once.
+        QCOMPARE(requested.count(), 1);
+        QVERIFY2(exactFrame(exitRequested, expected), describe("pending exit").constData());
+        QVERIFY(exactFrame(window->frameGeometry(), expected));
+        while (client.configure->count() < 2) {
+            QVERIFY(client.configure->wait());
+        }
+        QCOMPARE(client.configure->first().at(0).toUInt(), entrySerial);
+    } else {
+        QVERIFY(client.configure->wait());
+    }
+    exitSize = client.toplevelConfigure->last().at(0).value<QSize>();
+    const auto exitStates = client.toplevelConfigure->last().at(1).value<Test::XdgToplevel::States>();
+    qInfo() << "exit configure serial" << client.configure->last().at(0).toUInt() << "size" << exitSize << "states" << exitStates;
+    QVERIFY(!exitStates.testFlag(Test::XdgToplevel::State::Fullscreen));
+    // Acknowledges the newest configure only, skipping an unanswered entry.
+    QVERIFY(client.follow());
+    QVERIFY(client.answerAll());
+    qInfo().noquote() << describe("exit committed");
+    QVERIFY(!client.pending(window));
+    QVERIFY(!window->isRequestedFullScreen());
+    QVERIFY(!window->isFullScreen());
+    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+    QCOMPARE(window->nextDecoration(), returnedDecoration.data());
+    QVERIFY(window->decoration());
+    QCOMPARE(window->decoration()->borders(), borders);
+    QVERIFY2(owns(), describe("exit owner").constData());
+    QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+    QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
+    QVERIFY(f.emissions.isEmpty());
+    QVERIFY(writerUnchanged());
+    QVERIFY2(exactFrame(window->frameGeometry(), expected), describe("exit frame").constData());
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), expected), describe("exit moveResize").constData());
+    QCOMPARE(client.committed, preModeBuffer);
+    QCOMPARE(exitSize, preModeBuffer);
+    QVERIFY2(exactFrame(exitRequested, expected), frameText(exitRequested).constData());
+
+    // The same width again is inert.
+    const auto request = window->geometryRequestGeneration();
+    const auto update = window->m_geometryUpdateGeneration;
+    const auto continuation = window->m_placementContinuationRevision;
+    QVERIFY(client.configure->isEmpty());
+    QVERIFY(client.toplevelConfigure->isEmpty());
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, 1.0), Result::Accepted);
+    QCOMPARE(window->geometryRequestGeneration(), request);
+    QCOMPARE(window->m_geometryUpdateGeneration, update);
+    QCOMPARE(window->m_placementContinuationRevision, continuation);
+    QVERIFY(!client.configure->wait(30));
+    QVERIFY2(owns(), describe("after same width").constData());
+    QVERIFY(exactFrame(window->frameGeometry(), expected));
+
+    // The explicit untile restores the floating frame and leaves the placement as it was.
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(client.answerAll());
+    QVERIFY2(exactFrame(window->frameGeometry(), f.floating), frameText(window->frameGeometry()).constData());
+    QVERIFY(exactFrame(window->moveResizeGeometry(), f.floating));
+    QCOMPARE(client.committed, f.floatingBuffer);
+    QCOMPARE(f.emissions.count(), 1);
+    QVERIFY(exactFrame(f.emissions.first().first, f.floating));
+    QVERIFY(exactFrame(f.emissions.first().second, f.floating));
+    QVERIFY(!window->m_transientOwnership);
     QVERIFY(!f.writer->isReserved(f.id));
     QCOMPARE(f.writer->snapshot().entries, writer.entries);
     QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
