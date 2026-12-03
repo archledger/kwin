@@ -2764,9 +2764,10 @@ XdgToplevelWindow::OwnedFullScreenOutcome XdgToplevelWindow::setFullScreenOwned(
     // that revoked ownership, changed fenced state, wrote the fullscreen or maximize intent (even
     // back to the same value) or changed the requested output holds the newer intent: nothing but
     // the state write happened, and only that is published.
-    // An exit to an unmaximized tile whose server decoration returns now: the plan fitted the tile
-    // without that decoration, which does not exist while fullscreen. What deciding between the
-    // plan's rectangle and the owned target needs is captured before the decoration's callbacks.
+    // An exit to an unmaximized or horizontally maximized tile whose server decoration returns now:
+    // the plan fitted the tile without that decoration, which does not exist while fullscreen.
+    // What deciding between the plan's rectangle and the owned target needs is captured before the
+    // decoration's callbacks.
     struct ReturnBasis
     {
         RectF target;
@@ -2776,7 +2777,8 @@ XdgToplevelWindow::OwnedFullScreenOutcome XdgToplevelWindow::setFullScreenOwned(
         QPointer<LogicalOutput> output;
     };
     std::optional<ReturnBasis> returning;
-    if (!set && plan.maximizeMode == MaximizeRestore && !m_nextDecoration && surface() && transientOwnershipIsCurrent(plan.generation)) {
+    if (!set && (plan.maximizeMode == MaximizeRestore || plan.maximizeMode == MaximizeHorizontal) && !m_nextDecoration && surface()
+        && transientOwnershipIsCurrent(plan.generation)) {
         returning = ReturnBasis{m_transientOwnership->target, m_transientOwnership->tile->windowGeometry(), nextTargetScale(),
                                 surface()->serverScale() * surface()->compositorToClientScale(), moveResizeOutput()};
     }
@@ -2804,8 +2806,9 @@ XdgToplevelWindow::OwnedFullScreenOutcome XdgToplevelWindow::setFullScreenOwned(
     }
     // The exit returns to the owned target, not the plan's rectangle, when the returning server
     // decoration makes that target the fit of the same tile again, on the same output and scales.
-    // The decoration is then sealed: the object, its borders as the plugin states them (which the
-    // request is dispatched under) and as they will be configured.
+    // A horizontal maximize keeps the plan's work-area edges and takes only the recorded top and
+    // bottom. The decoration is then sealed: the object, its borders as the plugin states them
+    // (which the request is dispatched under) and as they will be configured.
     struct SealedDecoration
     {
         QPointer<KDecoration3::Decoration> decoration;
@@ -2813,30 +2816,40 @@ XdgToplevelWindow::OwnedFullScreenOutcome XdgToplevelWindow::setFullScreenOwned(
         QMarginsF wire;
         RectF cell;
         qreal scale;
+        RectF recorded;
     };
     std::optional<SealedDecoration> sealed;
     RectF target = plan.target;
-    if (returning && returning->output && m_nextDecoration && m_nextDecoration->style() == KDecoration3::Style::Titled && m_nextDecorationState
-        && returning->target != plan.target) {
+    if (returning) {
         const RectF recorded = returning->target;
-        LogicalOutput *output = returning->output.data();
-        const QMarginsF next = m_nextDecoration->nextState()->borders();
-        const QMarginsF wire = m_nextDecorationState->borders();
-        if (m_transientOwnership->target == recorded && m_transientOwnership->tile->windowGeometry() == returning->cell
-            && moveResizeOutput() == output && nextTargetScale() == returning->scale && output->scale() == returning->scale
-            && surface()->serverScale() * surface()->compositorToClientScale() == returning->clientScale && next == wire
-            && samePixels(transientTileFrame(returning->cell), recorded, returning->scale) && isTransientRestoreFrameFeasible(recorded)
-            && workspace()->outputAt(recorded.center()) == output) {
-            target = recorded;
-            sealed = SealedDecoration{m_nextDecoration.get(), next, wire, returning->cell, returning->scale};
+        RectF projected = recorded;
+        if (plan.maximizeMode == MaximizeHorizontal) {
+            projected = plan.target;
+            projected.setTop(recorded.top());
+            projected.setBottom(recorded.bottom());
+        }
+        if (returning->output && m_nextDecoration && m_nextDecoration->style() == KDecoration3::Style::Titled && m_nextDecorationState
+            && projected != plan.target) {
+            LogicalOutput *output = returning->output.data();
+            const QMarginsF next = m_nextDecoration->nextState()->borders();
+            const QMarginsF wire = m_nextDecorationState->borders();
+            if (m_transientOwnership->target == recorded && m_transientOwnership->tile->windowGeometry() == returning->cell
+                && moveResizeOutput() == output && nextTargetScale() == returning->scale && output->scale() == returning->scale
+                && surface()->serverScale() * surface()->compositorToClientScale() == returning->clientScale && next == wire
+                && samePixels(transientTileFrame(returning->cell), recorded, returning->scale) && isTransientRestoreFrameFeasible(recorded)
+                && workspace()->outputAt(projected.center()) == output) {
+                target = projected;
+                sealed = SealedDecoration{m_nextDecoration.get(), next, wire, returning->cell, returning->scale, recorded};
+            }
         }
     }
     // Neither the fence nor the ownership record sees the fullscreen, output or maximize intent or
     // the client's size limits, so the owned writes carry them as their own constraint for every
     // child boundary; captured by value, the constraint outlives nothing of this frame. A sealed
-    // decoration, cell and scale are part of it, and so is the owned target's own feasibility.
+    // decoration, cell and scale are part of it, and so is the recorded owned frame's own
+    // feasibility (not that of a maximized axis spanning the work area).
     const auto constraint = [this, managed = plan.managed, maximizeMode = plan.maximizeMode, maximizeRevision = plan.maximizeRevision,
-                             intentRevision, hadRequestedOutput, requestedOutput, set, sealed, target]() {
+                             intentRevision, hadRequestedOutput, requestedOutput, set, sealed]() {
         return m_fullScreenIntentRevision == intentRevision && m_requestedMaximizeRevision == maximizeRevision
             && (hadRequestedOutput ? (!requestedOutput.isNull() && m_fullScreenRequestedOutput.data() == requestedOutput.data())
                                    : m_fullScreenRequestedOutput.isNull())
@@ -2845,7 +2858,7 @@ XdgToplevelWindow::OwnedFullScreenOutcome XdgToplevelWindow::setFullScreenOwned(
                 || (sealed->decoration && m_nextDecoration.get() == sealed->decoration.data() && m_nextDecoration->nextState()->borders() == sealed->next
                     && m_nextDecorationState && m_nextDecorationState->borders() == sealed->wire && m_transientOwnership && m_transientOwnership->tile
                     && m_transientOwnership->tile->windowGeometry() == sealed->cell && nextTargetScale() == sealed->scale
-                    && isTransientRestoreFrameFeasible(target)));
+                    && isTransientRestoreFrameFeasible(sealed->recorded)));
     };
     const auto configured = makeTileAssignmentFence();
     if (set) {
