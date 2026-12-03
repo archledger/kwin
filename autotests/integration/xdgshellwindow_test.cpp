@@ -14311,13 +14311,14 @@ void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthRefusals()
             refuse(int(Result::Refused), generation, window, width, token);
         }
     }
-    // The token is the exact text registerProvider returned: QUuid would also read the provider's
-    // identifier from it with text after the closing brace, or without that brace.
-    QVERIFY(QUuid(f.token + QStringLiteral("x")).toString() == f.token);
-    QVERIFY(QUuid(f.token.chopped(1)).toString() == f.token);
+    // The token is the exact text registerProvider returned, not another spelling of the
+    // provider's identifier: none with text after the closing brace or without that brace (which
+    // Qt 6.11 QUuid reads as the identifier), and none without the braces, which QUuid documents
+    // as optional.
     for (const qreal width : {1.0, 0.5}) {
         refuse(int(Result::Refused), generation, window, width, f.token + QStringLiteral("x"));
         refuse(int(Result::Refused), generation, window, width, f.token.chopped(1));
+        refuse(int(Result::Refused), generation, window, width, QUuid(f.token).toString(QUuid::WithoutBraces));
     }
     // The exact token at the width the master has: Accepted with its frame, and nothing changes.
     {
