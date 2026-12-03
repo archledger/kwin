@@ -525,7 +525,8 @@ TransientTileController::Result TransientTileController::setOwnedWidth(quint64 g
     }
     auto *const leaf = m_tile.data();
     const RectF oldRelative = leaf->relativeGeometry();
-    const RectF relative(oldRelative.x(), oldRelative.y(), relativeWidth, oldRelative.height());
+    RectF relative = oldRelative;
+    relative.setWidth(relativeWidth);
     if (!validGeometry(relative)) {
         return Result::InvalidGeometry;
     }
@@ -533,7 +534,8 @@ TransientTileController::Result TransientTileController::setOwnedWidth(quint64 g
     const auto output = m_manager->output();
     const RectF cell = leaf->windowGeometryFor(relative);
     const RectF fitted = window->transientTileFrame(cell);
-    const RectF target(oldTarget.x(), oldTarget.y(), fitted.width(), oldTarget.height());
+    RectF target = oldTarget;
+    target.setWidth(fitted.width());
     if (!window->isTransientTileTargetFeasible(target) || !window->isTransientTileFrame(target, cell)
         || !output->geometryF().contains(target) || workspace()->outputAt(target.center()) != output) {
         return Result::Ineligible;
@@ -548,6 +550,7 @@ TransientTileController::Result TransientTileController::setOwnedWidth(quint64 g
     leaf->m_relativeGeometry = relative;
     window->m_transientOwnership->target = target;
     const auto current = [&]() {
+        // Check lifetime first: a callback can destroy the controller or leaf.
         return mutation.current(leaf) && m_ownershipGeneration == owner && admissionCurrent(window, generation)
             && sameFrame(window->m_transientOwnership->target, target) && sameFrame(leaf->relativeGeometry(), relative);
     };

@@ -436,6 +436,7 @@ private Q_SLOTS:
     void testOffGridMaximizeRestoreFinalState();
     void testOwnedWidth_data();
     void testOwnedWidth();
+    void testOwnedWidthPreservesRelativeEdges();
     void testOwnedWidthRefusals_data();
     void testOwnedWidthRefusals();
     void testOwnedWidthRetry_data();
@@ -13113,6 +13114,26 @@ void TestXdgShellWindow::testOwnedWidth()
     QCOMPARE(f.writer->snapshot().entries, writer.entries);
     QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
     QCOMPARE(f.writer->snapshot().persistedRevision, writer.persistedRevision);
+}
+
+void TestXdgShellWindow::testOwnedWidthPreservesRelativeEdges()
+{
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1, 0));
+    const RectF start(QPointF(0, 0.3), QPointF(0.5, 0.9));
+    QVERIFY(publishedRestoreAdmit(&f, true, 1, start));
+    Tile *leaf = f.controller->tile();
+    QVERIFY(leaf->relativeGeometry() == start);
+
+    Window *window = f.client.window;
+    QCOMPARE(f.controller->setOwnedWidth(f.controller->generation(), window, 0.375), Result::Accepted);
+    QVERIFY(f.client.answerAll());
+    QVERIFY(exactFrame(window->frameGeometry(), QRectF(4, 272, 534, 536)));
+
+    const RectF expected(QPointF(0, 0.3), QPointF(0.375, 0.9));
+    const RectF actual = leaf->relativeGeometry();
+    QVERIFY2(actual == expected, qPrintable(QStringLiteral("bottom: %1, expected %2").arg(actual.bottom(), 0, 'g', 17).arg(expected.bottom(), 0, 'g', 17)));
 }
 
 void TestXdgShellWindow::testOwnedWidthRefusals_data()
