@@ -46,6 +46,8 @@ public:
 
     Result createTree(TileManager *manager, VirtualDesktop *desktop, const RectF &geometry);
     Result setGeometry(quint64 generation, const RectF &geometry);
+    // Changes the admitted leaf's width. Accepted does not imply a matching client commit.
+    Result setOwnedWidth(quint64 generation, Window *window, qreal relativeWidth);
     Result clearTree(quint64 generation);
     Result admit(quint64 generation, Window *window, TransientPlacementWriter *writer, const QUuid &provider,
                  const QString &key, quint64 providerRevision, quint64 mapRevision);
