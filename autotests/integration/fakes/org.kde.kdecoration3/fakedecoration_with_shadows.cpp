@@ -9,6 +9,7 @@
 
 #include <QPainter>
 
+#include <KDecoration3/DecoratedWindow>
 #include <KDecoration3/Decoration>
 #include <KPluginFactory>
 
@@ -32,6 +33,17 @@ public:
 public Q_SLOTS:
     bool init() override
     {
+        // A window captioned "kwin-test-top-border=<n>" gets a top border of n on every decoration
+        // created for it, as a theme sets its borders; other windows keep none.
+        const QString prefix = QStringLiteral("kwin-test-top-border=");
+        const QString caption = window()->caption();
+        if (caption.startsWith(prefix)) {
+            bool valid = false;
+            const qreal top = caption.mid(prefix.size()).section(QLatin1Char(' '), 0, 0).toDouble(&valid);
+            if (valid) {
+                setBorders(QMarginsF(0, top, 0, 0));
+            }
+        }
         const int shadowSize = 128;
         const int offsetTop = 64;
         const int offsetLeft = 48;
