@@ -240,6 +240,8 @@ private Q_SLOTS:
     void transientControllerRemovedDesktop_data();
     void transientControllerRemovedDesktop();
     void transientReleaseAfterClosedRegistration();
+    void leafGeometry_data();
+    void leafGeometry();
 
 private:
     void createSimpleLayout();
@@ -5956,6 +5958,83 @@ void TilesTest::requestedGeometryChangedAfterX11Tile()
 #else
     QSKIP("KWin was built without X11 support");
 #endif
+}
+
+void TilesTest::leafGeometry_data()
+{
+    // Exact cell and window frames from a stored relative rectangle, with the default 4 px padding:
+    // position and size each rounded on their own (an off-grid rectangle shows it: rounding the
+    // edges, or QRectF::toRect(), gives a different width), full padding at an edge with
+    // left()/top() == 0 or right()/bottom() >= 1, half padding elsewhere, and the cell clipped
+    // to the output, not to the work area: with a 50 px exclusive left panel the cell is laid
+    // out in the work area but may still reach under the panel.
+    QTest::addColumn<int>("outputIndex");
+    QTest::addColumn<bool>("leftPanel");
+    QTest::addColumn<RectF>("relative");
+    QTest::addColumn<RectF>("absolute");
+    QTest::addColumn<RectF>("window");
+
+    QTest::newRow("x 0, half width") << 0 << false << RectF(0, 0, 0.5, 1) << RectF(0, 0, 640, 1024) << RectF(4, 4, 634, 1016);
+    QTest::newRow("x 0.5, half width, right edge 1.0") << 0 << false << RectF(0.5, 0, 0.5, 1) << RectF(640, 0, 640, 1024) << RectF(642, 4, 634, 1016);
+    QTest::newRow("x 0.5, short of the right edge") << 0 << false << RectF(0.5, 0, 0.49, 1) << RectF(640, 0, 627, 1024) << RectF(642, 4, 623, 1016);
+    QTest::newRow("x 0, full width") << 0 << false << RectF(0, 0, 1, 1) << RectF(0, 0, 1280, 1024) << RectF(4, 4, 1272, 1016);
+    QTest::newRow("x 0.5, full width, clipped right") << 0 << false << RectF(0.5, 0, 1, 1) << RectF(640, 0, 1280, 1024) << RectF(642, 4, 634, 1016);
+    QTest::newRow("x -0.25, clipped left") << 0 << false << RectF(-0.25, 0, 0.5, 1) << RectF(-320, 0, 640, 1024) << RectF(4, 4, 314, 1016);
+    QTest::newRow("off-grid") << 0 << false << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(129, 256, 513, 512) << RectF(131, 258, 509, 508);
+    QTest::newRow("second output, x 0.5, half width") << 1 << false << RectF(0.5, 0, 0.5, 1) << RectF(1920, 0, 640, 1024) << RectF(1922, 4, 634, 1016);
+    QTest::newRow("second output, off-grid") << 1 << false << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(1409, 256, 513, 512) << RectF(1411, 258, 509, 508);
+    QTest::newRow("panel, x 0, half width") << 0 << true << RectF(0, 0, 0.5, 1) << RectF(50, 0, 615, 1024) << RectF(54, 4, 609, 1016);
+    QTest::newRow("panel, x 0.5, half width, right edge 1.0") << 0 << true << RectF(0.5, 0, 0.5, 1) << RectF(665, 0, 615, 1024) << RectF(667, 4, 609, 1016);
+    QTest::newRow("panel, x 0, full width") << 0 << true << RectF(0, 0, 1, 1) << RectF(50, 0, 1230, 1024) << RectF(54, 4, 1222, 1016);
+    QTest::newRow("panel, off-grid") << 0 << true << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(173, 256, 492, 512) << RectF(175, 258, 488, 508);
+    QTest::newRow("panel, x -0.1, clipped to the output") << 0 << true << RectF(-0.1, 0, 0.5, 1) << RectF(-73, 0, 615, 1024) << RectF(4, 4, 536, 1016);
+}
+
+void TilesTest::leafGeometry()
+{
+    QFETCH(int, outputIndex);
+    QFETCH(bool, leftPanel);
+    QFETCH(RectF, relative);
+    QFETCH(RectF, absolute);
+    QFETCH(RectF, window);
+
+    LogicalOutput *output = workspace()->outputs().at(outputIndex);
+    std::unique_ptr<KWayland::Client::Surface> panelSurface;
+    std::unique_ptr<Test::LayerSurfaceV1> panelShellSurface;
+    if (leftPanel) {
+        Test::destroyWaylandConnection();
+        QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::LayerShellV1));
+        panelSurface = Test::createSurface();
+        panelShellSurface = Test::createLayerSurfaceV1(panelSurface.get(), QStringLiteral("panel"));
+        panelShellSurface->set_size(50, 0);
+        panelShellSurface->set_anchor(Test::LayerSurfaceV1::anchor_left | Test::LayerSurfaceV1::anchor_top | Test::LayerSurfaceV1::anchor_bottom);
+        panelShellSurface->set_exclusive_zone(50);
+        panelSurface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QSignalSpy configureRequested(panelShellSurface.get(), &Test::LayerSurfaceV1::configureRequested);
+        QVERIFY(configureRequested.wait());
+        QVERIFY(Test::renderAndWaitForShown(panelSurface.get(), configureRequested.last().at(1).toSize(), Qt::blue));
+        QCOMPARE(workspace()->clientArea(MaximizeArea, output), RectF(50, 0, 1230, 1024));
+    } else {
+        QTRY_COMPARE(workspace()->clientArea(MaximizeArea, output), output->geometryF());
+    }
+
+    NativeTestTile tile(workspace()->tileManager(output));
+    QCOMPARE(tile.padding(), 4.0);
+    tile.setRelativeGeometry(relative);
+    QCOMPARE(tile.relativeGeometry(), relative);
+    QCOMPARE(tile.absoluteGeometry(), absolute);
+    QCOMPARE(tile.windowGeometry(), window);
+
+    // The prospective helpers give the same frames for a rectangle that is not the stored one,
+    // and the stored rectangle's frames through them equal the getters'.
+    const RectF stored(0.25, 0.25, 0.5, 0.5);
+    tile.setRelativeGeometry(stored);
+    QCOMPARE(tile.relativeGeometry(), stored);
+    QCOMPARE(tile.absoluteGeometryFor(relative), absolute);
+    QCOMPARE(tile.windowGeometryFor(relative), window);
+    QCOMPARE(tile.absoluteGeometryFor(stored), tile.absoluteGeometry());
+    QCOMPARE(tile.windowGeometryFor(stored), tile.windowGeometry());
+    QCOMPARE(tile.relativeGeometry(), stored);
 }
 
 }
