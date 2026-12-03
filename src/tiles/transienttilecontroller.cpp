@@ -181,16 +181,27 @@ private:
             return true;
         }
         m_relativeGeometry = geometry;
+        return publishGeometry(geometry, mutation);
+    }
+
+    bool publishGeometry(const RectF &geometry, const TransientTileController::Mutation &mutation)
+    {
+        const auto current = [&]() {
+            return mutation.current(this) && m_relativeGeometry == geometry;
+        };
+        if (!current()) {
+            return false;
+        }
         Q_EMIT relativeGeometryChanged();
-        if (!mutation.current(this)) {
+        if (!current()) {
             return false;
         }
         Q_EMIT absoluteGeometryChanged();
-        if (!mutation.current(this)) {
+        if (!current()) {
             return false;
         }
         Q_EMIT windowGeometryChanged();
-        return mutation.current(this);
+        return current();
     }
 
     QPointer<TransientTileController> m_controller;
@@ -485,6 +496,79 @@ TransientTileController::Result TransientTileController::setGeometry(quint64 gen
     }
     Mutation mutation(this);
     return m_tile->applyGeometry(geometry, mutation) ? Result::Accepted : Result::Superseded;
+}
+
+TransientTileController::Result TransientTileController::setOwnedWidth(quint64 generation, Window *window, qreal relativeWidth)
+{
+    if (m_mutating || m_shuttingDown) {
+        return Result::Busy;
+    }
+    if (!m_root || !m_tile || generation == 0 || generation != m_generation) {
+        return Result::StaleGeneration;
+    }
+    if (!window || !window->supportsAssignmentGeometryRequest()) {
+        return Result::Ineligible;
+    }
+    if (m_window != window) {
+        // Untile detaches the owner before the client answers the restore.
+        const auto &record = window->m_transientOwnership;
+        if (!m_window && record && record->tile == m_tile && record->restoreAttempt && !record->restoreAttempt->cancelled) {
+            return Result::Busy;
+        }
+        return Result::Ineligible;
+    }
+    const quint64 owner = m_ownershipGeneration;
+    if (!m_membershipPublished || !window->transientOwnershipIsCurrent(owner)
+        || !window->m_transientOwnership->admitted || window->m_transientOwnership->restoreAttempt
+        || !admissionCurrent(window, generation) || !window->canStartOwnedResizeRequest()) {
+        return Result::Busy;
+    }
+    auto *const leaf = m_tile.data();
+    const RectF oldRelative = leaf->relativeGeometry();
+    RectF relative = oldRelative;
+    relative.setWidth(relativeWidth);
+    if (!validGeometry(relative)) {
+        return Result::InvalidGeometry;
+    }
+    const RectF oldTarget = window->m_transientOwnership->target;
+    const auto output = m_manager->output();
+    const RectF cell = leaf->windowGeometryFor(relative);
+    const RectF fitted = window->transientTileFrame(cell);
+    RectF target = oldTarget;
+    target.setWidth(fitted.width());
+    if (!window->isTransientTileTargetFeasible(target) || !window->isTransientTileFrame(target, cell)
+        || !output->geometryF().contains(target) || workspace()->outputAt(target.center()) != output) {
+        return Result::Ineligible;
+    }
+    if (sameFrame(target, oldTarget) && sameFrame(window->frameGeometry(), target) && sameFrame(window->moveResizeGeometry(), target)) {
+        return Result::Accepted;
+    }
+
+    Mutation mutation(this);
+    // The fence keeps the window alive through dispatch and metadata notifications.
+    const auto fence = window->makeTileAssignmentFence();
+    leaf->m_relativeGeometry = relative;
+    window->m_transientOwnership->target = target;
+    const auto current = [&]() {
+        // Check lifetime first: a callback can destroy the controller or leaf.
+        return mutation.current(leaf) && m_ownershipGeneration == owner && admissionCurrent(window, generation)
+            && sameFrame(window->m_transientOwnership->target, target) && sameFrame(leaf->relativeGeometry(), relative);
+    };
+    const auto request = window->requestMoveResizeForOwnership(target, Window::MoveResizeMode::MoveResize, fence, owner, current);
+    if (request.requestGeneration == 0) {
+        // No callback has run, so both staged fields still belong to this operation.
+        leaf->m_relativeGeometry = oldRelative;
+        window->m_transientOwnership->target = oldTarget;
+        return request.result.outcome == Window::AssignmentStepOutcome::Superseded ? Result::Superseded : Result::Refused;
+    }
+    // Metadata is observable even if dispatch or a notification released this window.
+    if (!sameFrame(oldRelative, relative) && mutation.current(leaf)) {
+        leaf->publishGeometry(relative, mutation);
+    }
+    if (request.result.outcome != Window::AssignmentStepOutcome::AppliedCurrent || !window->assignmentResultIsCurrent(request.result)) {
+        return Result::Superseded;
+    }
+    return Result::Accepted;
 }
 
 TransientTileController::Result TransientTileController::clearTree(quint64 generation)
