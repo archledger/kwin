@@ -187,9 +187,13 @@ QVariantMap TransientTilingApi::resizeMasterWidth(int generation, Window *window
     if (!controller || generation <= 0) {
         return {{QStringLiteral("result"), -1}};
     }
+    // Only the exact text registerProvider returned: QUuid also reads other spellings of the
+    // identifier, and a null one is refused.
+    const QUuid parsed(providerToken);
     // The reply is built from the returned value alone: the request's notifications may have
     // ended the controller's tree, the window or the provider.
-    const auto reply = controller->setOwnedWidthForProvider(generation, window, relativeWidth, QUuid(providerToken));
+    const auto reply = controller->setOwnedWidthForProvider(generation, window, relativeWidth,
+                                                            parsed.toString() == providerToken ? parsed : QUuid());
     QVariantMap out{{QStringLiteral("result"), static_cast<int>(reply.result)}};
     if (reply.result == TransientTileController::Result::Accepted && reply.target) {
         out.insert(QStringLiteral("target"), QVariantMap{

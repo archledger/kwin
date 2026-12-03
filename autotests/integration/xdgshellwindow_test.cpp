@@ -14311,6 +14311,29 @@ void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthRefusals()
             refuse(int(Result::Refused), generation, window, width, token);
         }
     }
+    // The token is the exact text registerProvider returned: QUuid would also read the provider's
+    // identifier from it with text after the closing brace, or without that brace.
+    QVERIFY(QUuid(f.token + QStringLiteral("x")).toString() == f.token);
+    QVERIFY(QUuid(f.token.chopped(1)).toString() == f.token);
+    for (const qreal width : {1.0, 0.5}) {
+        refuse(int(Result::Refused), generation, window, width, f.token + QStringLiteral("x"));
+        refuse(int(Result::Refused), generation, window, width, f.token.chopped(1));
+    }
+    // The exact token at the width the master has: Accepted with its frame, and nothing changes.
+    {
+        const auto request = window->geometryRequestGeneration();
+        const auto update = window->m_geometryUpdateGeneration;
+        const auto continuation = window->m_placementContinuationRevision;
+        const auto noop = scriptResizeMasterWidth(f.facade.api, generation, window, 0.5, f.token);
+        QVERIFY2(noop.callable, scriptReplyText(noop).constData());
+        QCOMPARE(noop.result, int(Result::Accepted));
+        QCOMPARE(noop.keys, QStringLiteral("result,target"));
+        QVERIFY2(exactFrame(noop.target, targetBefore), scriptReplyText(noop).constData());
+        QCOMPARE(window->geometryRequestGeneration(), request);
+        QCOMPARE(window->m_geometryUpdateGeneration, update);
+        QCOMPARE(window->m_placementContinuationRevision, continuation);
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+    }
     // The facade's own answer for a generation no tree has; a later one is the controller's.
     refuse(-1, 0, window, 1.0, f.token);
     refuse(-1, -1, window, 1.0, f.token);
@@ -14373,7 +14396,16 @@ void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthRetiredProvider()
     QTRY_VERIFY(!f.facade.hasTree());
     QVERIFY(!window->tile());
     expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token), int(Result::StaleGeneration));
-    QVERIFY(!client.configure->wait(30));
+    // The release clears the requested tile, which schedules one configure of the window's
+    // states (XdgToplevelWindow::doSetQuickTileMode). It arrives whenever the configure timer
+    // fires, so it may already be here; it is the size the client has, not a resize.
+    QVERIFY(!client.configure->isEmpty() || client.configure->wait());
+    QCOMPARE(client.configure->count(), 1);
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), client.committed);
+    const QSize committed = client.committed;
+    QVERIFY(client.follow());
+    QCOMPARE(client.committed, committed);
+    expectNoTarget(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token), int(Result::StaleGeneration));
 }
 
 void TestXdgShellWindow::testTransientTilingFacadeOwnedWidthSuperseded_data()
