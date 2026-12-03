@@ -241,12 +241,17 @@ RectF Tile::relativeGeometry() const
 
 RectF Tile::absoluteGeometry() const
 {
+    return absoluteGeometryFor(m_relativeGeometry);
+}
+
+RectF Tile::absoluteGeometryFor(const RectF &relative) const
+{
     const RectF workArea = workspace()->clientArea(MaximizeArea, m_tiling->output());
 
-    return RectF(QPointF(std::lerp(workArea.left(), workArea.right(), m_relativeGeometry.left()),
-                         std::lerp(workArea.top(), workArea.bottom(), m_relativeGeometry.top())),
-                 QPointF(std::lerp(workArea.left(), workArea.right(), m_relativeGeometry.right()),
-                         std::lerp(workArea.top(), workArea.bottom(), m_relativeGeometry.bottom())));
+    return RectF(QPointF(std::lerp(workArea.left(), workArea.right(), relative.left()),
+                         std::lerp(workArea.top(), workArea.bottom(), relative.top())),
+                 QPointF(std::lerp(workArea.left(), workArea.right(), relative.right()),
+                         std::lerp(workArea.top(), workArea.bottom(), relative.bottom())));
 }
 
 RectF Tile::absoluteGeometryInScreen() const
@@ -256,14 +261,19 @@ RectF Tile::absoluteGeometryInScreen() const
 
 RectF Tile::windowGeometry() const
 {
+    return windowGeometryFor(m_relativeGeometry);
+}
+
+RectF Tile::windowGeometryFor(const RectF &relative) const
+{
     // Apply half padding between tiles and full against the screen edges
     QMarginsF effectiveMargins;
-    effectiveMargins.setLeft(m_relativeGeometry.left() > 0.0 ? m_padding / 2.0 : m_padding);
-    effectiveMargins.setTop(m_relativeGeometry.top() > 0.0 ? m_padding / 2.0 : m_padding);
-    effectiveMargins.setRight(m_relativeGeometry.right() < 1.0 ? m_padding / 2.0 : m_padding);
-    effectiveMargins.setBottom(m_relativeGeometry.bottom() < 1.0 ? m_padding / 2.0 : m_padding);
+    effectiveMargins.setLeft(relative.left() > 0.0 ? m_padding / 2.0 : m_padding);
+    effectiveMargins.setTop(relative.top() > 0.0 ? m_padding / 2.0 : m_padding);
+    effectiveMargins.setRight(relative.right() < 1.0 ? m_padding / 2.0 : m_padding);
+    effectiveMargins.setBottom(relative.bottom() < 1.0 ? m_padding / 2.0 : m_padding);
 
-    const auto geom = absoluteGeometry();
+    const auto geom = absoluteGeometryFor(relative);
     return geom.intersected(m_tiling->output()->geometryF()) - effectiveMargins;
 }
 

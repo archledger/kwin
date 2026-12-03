@@ -1074,6 +1074,12 @@ bool XdgToplevelWindow::canStartTransientTileRequest(const RectF &target) const
     return !hasPendingNativeGeometry() && !requestedTile() && !tile() && isTransientTileTargetFeasible(target);
 }
 
+bool XdgToplevelWindow::canStartOwnedResizeRequest() const
+{
+    return m_isInitialized && readyForPainting() && isFiniteExtent(frameGeometry())
+        && !hasPendingNativeGeometry() && m_configureGravity == preferredConfigureGravity();
+}
+
 bool XdgToplevelWindow::isTransientGeometrySettled() const
 {
     return m_isInitialized && readyForPainting() && !isInteractiveMoveResize() && !hasPendingNativeGeometry()

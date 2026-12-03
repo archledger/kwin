@@ -5900,6 +5900,11 @@ bool Window::canStartTransientRestoreRequest(const RectF &target) const
     return false;
 }
 
+bool Window::canStartOwnedResizeRequest() const
+{
+    return false;
+}
+
 bool Window::isTransientGeometrySettled() const
 {
     return false;

@@ -346,6 +346,11 @@ protected:
 
     bool pick(const QPointF &point, Tile *&bestTile, qreal &bestScore) const;
 
+    // absoluteGeometry() and windowGeometry() for a prospective relative rectangle, with the
+    // current work area, output and padding; the stored geometry is not read.
+    RectF absoluteGeometryFor(const RectF &relative) const;
+    RectF windowGeometryFor(const RectF &relative) const;
+
     void insertChild(int position, Tile *item);
     void removeChild(Tile *child);
 
