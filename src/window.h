@@ -2213,7 +2213,7 @@ private:
         const quint64 providerRevision;
         const quint64 generation;
         RectF floating;
-        const RectF target;
+        RectF target; // The admission frame, then the last allocated owned width target.
         const QPointer<Tile> tile;
         const QPointer<TileManager> manager;
         const QPointer<LogicalOutput> output;
@@ -2470,6 +2470,7 @@ protected:
     quint64 requestedTransientTileGeneration() const;
     void commitTileFromConfigure(Tile *tile, quint64 transientGeneration);
     virtual bool canStartTransientTileRequest(const RectF &target) const;
+    virtual bool canStartOwnedResizeRequest() const;
     // Nothing of the native geometry is in flight and the frame is the requested geometry.
     virtual bool isTransientGeometrySettled() const;
     virtual bool canStartTransientRestoreRequest(const RectF &target) const;
