@@ -13,6 +13,8 @@
 #include <QPointer>
 #include <QUuid>
 
+#include <optional>
+
 namespace KWin
 {
 
@@ -41,6 +43,13 @@ public:
         Refused,
     };
 
+    // The owned width request's result and, only when Accepted, the managed frame it asked for.
+    struct OwnedWidthResult
+    {
+        Result result;
+        std::optional<RectF> target;
+    };
+
     explicit TransientTileController(QObject *parent = nullptr);
     ~TransientTileController() override;
 
@@ -48,6 +57,8 @@ public:
     Result setGeometry(quint64 generation, const RectF &geometry);
     // Changes the admitted leaf's width. Accepted does not imply a matching client commit.
     Result setOwnedWidth(quint64 generation, Window *window, qreal relativeWidth);
+    // The same request for the provider that admitted the window; any other provider is Refused.
+    OwnedWidthResult setOwnedWidthForProvider(quint64 generation, Window *window, qreal relativeWidth, const QUuid &provider);
     Result clearTree(quint64 generation);
     Result admit(quint64 generation, Window *window, TransientPlacementWriter *writer, const QUuid &provider,
                  const QString &key, quint64 providerRevision, quint64 mapRevision);
@@ -71,6 +82,7 @@ private:
     class Request;
     class Release;
 
+    OwnedWidthResult resizeOwnedWidth(quint64 generation, Window *window, qreal relativeWidth, const QUuid *provider);
     void resetTree();
     void nodeAboutToBeDestroyed(TransientTile *node);
     bool admissionCurrent(Window *window, quint64 generation) const;

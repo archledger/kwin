@@ -500,35 +500,56 @@ TransientTileController::Result TransientTileController::setGeometry(quint64 gen
 
 TransientTileController::Result TransientTileController::setOwnedWidth(quint64 generation, Window *window, qreal relativeWidth)
 {
+    return resizeOwnedWidth(generation, window, relativeWidth, nullptr).result;
+}
+
+TransientTileController::OwnedWidthResult TransientTileController::setOwnedWidthForProvider(quint64 generation, Window *window, qreal relativeWidth,
+                                                                                            const QUuid &provider)
+{
+    return resizeOwnedWidth(generation, window, relativeWidth, &provider);
+}
+
+// With a provider, only the one that admitted the window: checked on the window's own record
+// before anything is staged. The target leaves by value; nothing is read for it after dispatch.
+TransientTileController::OwnedWidthResult TransientTileController::resizeOwnedWidth(quint64 generation, Window *window, qreal relativeWidth,
+                                                                                    const QUuid *provider)
+{
     if (m_mutating || m_shuttingDown) {
-        return Result::Busy;
+        return {Result::Busy, std::nullopt};
     }
     if (!m_root || !m_tile || generation == 0 || generation != m_generation) {
-        return Result::StaleGeneration;
+        return {Result::StaleGeneration, std::nullopt};
     }
     if (!window || !window->supportsAssignmentGeometryRequest()) {
-        return Result::Ineligible;
+        return {Result::Ineligible, std::nullopt};
     }
+    const auto foreign = [&]() {
+        const auto &record = window->m_transientOwnership;
+        return provider && (provider->isNull() || !record || record->provider != *provider);
+    };
     if (m_window != window) {
         // Untile detaches the owner before the client answers the restore.
         const auto &record = window->m_transientOwnership;
         if (!m_window && record && record->tile == m_tile && record->restoreAttempt && !record->restoreAttempt->cancelled) {
-            return Result::Busy;
+            return {foreign() ? Result::Refused : Result::Busy, std::nullopt};
         }
-        return Result::Ineligible;
+        return {Result::Ineligible, std::nullopt};
+    }
+    if (foreign()) {
+        return {Result::Refused, std::nullopt};
     }
     const quint64 owner = m_ownershipGeneration;
     if (!m_membershipPublished || !window->transientOwnershipIsCurrent(owner)
         || !window->m_transientOwnership->admitted || window->m_transientOwnership->restoreAttempt
         || !admissionCurrent(window, generation) || !window->canStartOwnedResizeRequest()) {
-        return Result::Busy;
+        return {Result::Busy, std::nullopt};
     }
     auto *const leaf = m_tile.data();
     const RectF oldRelative = leaf->relativeGeometry();
     RectF relative = oldRelative;
     relative.setWidth(relativeWidth);
     if (!validGeometry(relative)) {
-        return Result::InvalidGeometry;
+        return {Result::InvalidGeometry, std::nullopt};
     }
     const RectF oldTarget = window->m_transientOwnership->target;
     const auto output = m_manager->output();
@@ -538,10 +559,10 @@ TransientTileController::Result TransientTileController::setOwnedWidth(quint64 g
     target.setWidth(fitted.width());
     if (!window->isTransientTileTargetFeasible(target) || !window->isTransientTileFrame(target, cell)
         || !output->geometryF().contains(target) || workspace()->outputAt(target.center()) != output) {
-        return Result::Ineligible;
+        return {Result::Ineligible, std::nullopt};
     }
     if (sameFrame(target, oldTarget) && sameFrame(window->frameGeometry(), target) && sameFrame(window->moveResizeGeometry(), target)) {
-        return Result::Accepted;
+        return {Result::Accepted, target};
     }
 
     Mutation mutation(this);
@@ -559,16 +580,16 @@ TransientTileController::Result TransientTileController::setOwnedWidth(quint64 g
         // No callback has run, so both staged fields still belong to this operation.
         leaf->m_relativeGeometry = oldRelative;
         window->m_transientOwnership->target = oldTarget;
-        return request.result.outcome == Window::AssignmentStepOutcome::Superseded ? Result::Superseded : Result::Refused;
+        return {request.result.outcome == Window::AssignmentStepOutcome::Superseded ? Result::Superseded : Result::Refused, std::nullopt};
     }
     // Metadata is observable even if dispatch or a notification released this window.
     if (!sameFrame(oldRelative, relative) && mutation.current(leaf)) {
         leaf->publishGeometry(relative, mutation);
     }
     if (request.result.outcome != Window::AssignmentStepOutcome::AppliedCurrent || !window->assignmentResultIsCurrent(request.result)) {
-        return Result::Superseded;
+        return {Result::Superseded, std::nullopt};
     }
-    return Result::Accepted;
+    return {Result::Accepted, target};
 }
 
 TransientTileController::Result TransientTileController::clearTree(quint64 generation)

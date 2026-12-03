@@ -104,6 +104,17 @@ public:
                                      const QString &providerToken);
 
     /**
+     * Changes the admitted master's tile width in place: relativeWidth is the tile's new width
+     * in the output's normalized coordinates. Only the provider that admitted the window may
+     * ask. Returns {result: int} with the controller's Result enum (-1 without a controller or
+     * for a generation of 0 or less); an Accepted reply adds target: {x, y, width, height}, the
+     * managed frame the request asked for. That is neither the tile's window cell nor the
+     * client's frame: the client commits it later, or another size.
+     */
+    Q_INVOKABLE QVariantMap resizeMasterWidth(int generation, Window *window, qreal relativeWidth,
+                                              const QString &providerToken);
+
+    /**
      * Releases the tree (the script's teardown). Returns the controller's Result enum.
      */
     Q_INVOKABLE int releaseTile(int generation);
