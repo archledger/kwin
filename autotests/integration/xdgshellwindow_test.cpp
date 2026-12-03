@@ -434,6 +434,16 @@ private Q_SLOTS:
     void testTransientOffGridSizeLimits();
     void testOffGridMaximizeRestoreFinalState_data();
     void testOffGridMaximizeRestoreFinalState();
+    void testOwnedWidth_data();
+    void testOwnedWidth();
+    void testOwnedWidthRefusals_data();
+    void testOwnedWidthRefusals();
+    void testOwnedWidthRetry_data();
+    void testOwnedWidthRetry();
+    void testOwnedWidthInterruption_data();
+    void testOwnedWidthInterruption();
+    void testOwnedWidthRestore_data();
+    void testOwnedWidthRestore();
     void testOffGridRestoreContextFinalState_data();
     void testOffGridRestoreContextFinalState();
     void testTransientTilingFacadeProviderKeepsRecording_data();
@@ -632,7 +642,7 @@ private Q_SLOTS:
 
 private:
     bool publishedRestoreShow(void *fixture, qreal scale, qreal titleBar);
-    bool publishedRestoreAdmit(void *fixture, bool answerAdmission, quint64 providerRevision);
+    bool publishedRestoreAdmit(void *fixture, bool answerAdmission, quint64 providerRevision, const RectF &geometry = RectF(0, 0, 0.5, 0.5));
     void publishedRestoreStep(void *fixture, const QByteArray &label);
 };
 
@@ -12888,14 +12898,14 @@ bool TestXdgShellWindow::publishedRestoreShow(void *opaque, qreal scale, qreal t
 
 // Admits the window to a quarter tile with its floating frame of the tile's fitted size at
 // 720,300; answerAdmission false leaves the admission's own configure unacknowledged.
-bool TestXdgShellWindow::publishedRestoreAdmit(void *opaque, bool answerAdmission, quint64 providerRevision)
+bool TestXdgShellWindow::publishedRestoreAdmit(void *opaque, bool answerAdmission, quint64 providerRevision, const RectF &geometry)
 {
     auto &f = *static_cast<PublishedRestoreFixture *>(opaque);
     using Result = TransientTileController::Result;
     Window *window = f.client.window;
     LogicalOutput *home = workspace()->outputAt(QPointF(100, 100));
     f.controller = std::make_unique<TransientTileController>();
-    if (f.controller->createTree(workspace()->tileManager(home), VirtualDesktopManager::self()->currentDesktop(home), RectF(0, 0, 0.5, 0.5)) != Result::Accepted) {
+    if (f.controller->createTree(workspace()->tileManager(home), VirtualDesktopManager::self()->currentDesktop(home), geometry) != Result::Accepted) {
         return false;
     }
     const RectF fit = window->transientTileFrame(f.controller->tile()->windowGeometry());
@@ -12964,6 +12974,556 @@ void TestXdgShellWindow::publishedRestoreStep(void *opaque, const QByteArray &la
     step.fullScreen = window->isFullScreen();
     step.entriesUnchanged = f.writer->snapshot().entries == f.entries;
     f.steps.append(step);
+}
+
+void TestXdgShellWindow::testOwnedWidth_data()
+{
+    QTest::addColumn<qreal>("scale");
+    QTest::addColumn<qreal>("titleBar");
+    QTest::addColumn<qreal>("edgeWidth");
+    QTest::addColumn<int>("mode");
+    QTest::addColumn<bool>("offset");
+    QTest::newRow("100-maximize") << 1.0 << 0.0 << 1432.0 << 1 << false;
+    QTest::newRow("100-fullscreen") << 1.0 << 0.0 << 1432.0 << 2 << false;
+    QTest::newRow("100-offset-right-edge") << 1.0 << 0.0 << 1254.0 << 0 << true;
+    QTest::newRow("125") << 1.25 << 0.0 << 1432.0 << 0 << false;
+    QTest::newRow("133-title50.25") << 4.0 / 3.0 << 50.25 << 1431.75 << 0 << false;
+    QTest::newRow("133-title50") << 4.0 / 3.0 << 50.0 << 1431.75 << 0 << false;
+}
+
+void TestXdgShellWindow::testOwnedWidth()
+{
+    QFETCH(qreal, scale);
+    QFETCH(qreal, titleBar);
+    QFETCH(qreal, edgeWidth);
+    QFETCH(int, mode);
+    QFETCH(bool, offset);
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, scale, titleBar));
+    const RectF start = offset ? RectF(0.125, 0.125, 0.5, 0.5) : RectF(0, 0, 0.5, 0.5);
+    QVERIFY(publishedRestoreAdmit(&f, true, 1, start));
+    auto &client = f.client;
+    Window *window = client.window;
+    Tile *leaf = f.controller->tile();
+    const auto generation = f.controller->generation();
+    const auto initial = window->frameGeometry();
+    const auto output = window->output();
+    const auto desktops = window->desktops();
+    const auto activities = window->activities();
+    const auto writer = f.writer->snapshot();
+    QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+    QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+    QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+
+    const qreal edge = 1 - start.x();
+    const qreal narrowWidth = offset ? 518 : 516;
+    for (const auto &[width, frameWidth, cellWidth] :
+         {std::tuple{0.3625, narrowWidth, narrowWidth}, std::tuple{edge, edgeWidth, offset ? 1254.0 : 1432.0}}) {
+        const auto before = window->geometryRequestGeneration();
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, width), Result::Accepted);
+        QCOMPARE(window->geometryRequestGeneration(), before + 1);
+        QCOMPARE(relative.count(), 1);
+        QCOMPARE(absolute.count(), 1);
+        QCOMPARE(geometry.count(), 1);
+        const QRectF requested(start.x(), start.y(), width, start.height());
+        QVERIFY(exactFrame(leaf->relativeGeometry(), requested));
+        QCOMPARE(leaf->windowGeometry().width(), cellWidth);
+        const RectF expected(initial.x(), initial.y(), frameWidth, initial.height());
+        QVERIFY(client.configure->wait());
+        QCOMPARE(client.configure->count(), 1);
+        QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(qRound(frameWidth), client.committed.height()));
+        QVERIFY(client.follow());
+        QVERIFY(!client.pending(window));
+        QVERIFY2(exactFrame(window->frameGeometry(), expected), frameText(window->frameGeometry()).constData());
+        QVERIFY(exactFrame(window->moveResizeGeometry(), expected));
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QCOMPARE(window->output(), output);
+        QCOMPARE(window->desktops(), desktops);
+        QCOMPARE(window->activities(), activities);
+        QCOMPARE(window->tile(), leaf);
+        QCOMPARE(window->requestedTile(), leaf);
+        QCOMPARE(window->m_transientOwnership->generation, f.generation);
+        QVERIFY(f.writer->ownsReservation(f.id, QString::number(f.generation)));
+        relative.clear();
+        absolute.clear();
+        geometry.clear();
+
+        if (width != edge) {
+            const auto current = window->geometryRequestGeneration();
+            const auto update = window->m_geometryUpdateGeneration;
+            const auto continuation = window->m_placementContinuationRevision;
+            QCOMPARE(f.controller->setGeometry(generation, RectF(0, 0, 0.5, 0.5)), Result::Busy);
+            QCOMPARE(f.controller->setOwnedWidth(generation, window, width), Result::Accepted);
+            QCOMPARE(f.controller->setOwnedWidth(generation, window, width + 0.00001), Result::Accepted);
+            QCOMPARE(window->geometryRequestGeneration(), current);
+            QCOMPARE(window->m_geometryUpdateGeneration, update);
+            QCOMPARE(window->m_placementContinuationRevision, continuation);
+            QVERIFY(exactFrame(leaf->relativeGeometry(), requested));
+            QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+            QVERIFY(!client.configure->wait(30));
+
+            if (mode == 1) {
+                std::unique_ptr<KWayland::Client::Surface> stackSurface(Test::createSurface());
+                std::unique_ptr<Test::XdgToplevel> stackShell(Test::createXdgToplevelSurface(stackSurface.get()));
+                auto stack = Test::renderAndWaitForShown(stackSurface.get(), QSize(300, 200), Qt::red);
+                QVERIFY(stack);
+                QVERIFY(client.answerAll());
+                const auto stackRequest = stack->geometryRequestGeneration();
+                const auto ownerRequest = window->geometryRequestGeneration();
+                QCOMPARE(f.controller->setOwnedWidth(generation, stack, 0.5), Result::Ineligible);
+                QCOMPARE(stack->geometryRequestGeneration(), stackRequest);
+                QCOMPARE(window->geometryRequestGeneration(), ownerRequest);
+                QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+                const RectF stackCell(550, 4, 800, 444);
+                QCOMPARE(f.controller->placeStackWindow(generation, stack, stackCell, f.token), Result::Accepted);
+                QVERIFY(exactFrame(stack->moveResizeGeometry(), stackCell));
+                QSignalSpy closed(stack, &Window::closed);
+                stackShell.reset();
+                stackSurface.reset();
+                QVERIFY(!closed.isEmpty() || closed.wait());
+                QVERIFY(client.answerAll());
+            }
+        }
+    }
+    const RectF resized = window->frameGeometry();
+    if (mode != 0) {
+        if (mode == 1) {
+            window->maximize(MaximizeFull);
+        } else {
+            window->setFullScreen(true);
+        }
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.5), Result::Busy);
+        QVERIFY(client.answerAll());
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.5), Result::Busy);
+        if (mode == 1) {
+            window->maximize(MaximizeRestore);
+        } else {
+            window->setFullScreen(false);
+        }
+        QVERIFY(client.answerAll());
+        QVERIFY2(exactFrame(window->frameGeometry(), resized), frameText(window->frameGeometry()).constData());
+        QVERIFY(exactFrame(window->transientTileFrame(leaf->windowGeometry()), resized));
+    }
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(client.answerAll());
+    QVERIFY(exactFrame(window->frameGeometry(), f.floating));
+    QCOMPARE(f.emissions.count(), 1);
+    QVERIFY(!f.writer->isReserved(f.id));
+    QCOMPARE(f.writer->snapshot().entries, writer.entries);
+    QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
+    QCOMPARE(f.writer->snapshot().persistedRevision, writer.persistedRevision);
+}
+
+void TestXdgShellWindow::testOwnedWidthRefusals_data()
+{
+    QTest::addColumn<int>("counter");
+    QTest::newRow("context-and-size-limits") << 0;
+    QTest::newRow("request-generation") << 1;
+    QTest::newRow("publication-generation") << 2;
+    QTest::newRow("continuation-revision") << 3;
+}
+
+void TestXdgShellWindow::testOwnedWidthRefusals()
+{
+    QFETCH(int, counter);
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1, 0));
+    QVERIFY(publishedRestoreAdmit(&f, counter != 0, 1));
+    auto &client = f.client;
+    Window *window = client.window;
+    Tile *leaf = f.controller->tile();
+    const auto generation = f.controller->generation();
+    const auto relativeBefore = leaf->relativeGeometry();
+    const auto targetBefore = window->m_transientOwnership->target;
+    const auto writerBefore = f.writer->snapshot();
+    QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+    QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+    QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+    const auto refuse = [&](Result reason, quint64 gen, Window *owner, qreal width) {
+        const auto request = window->geometryRequestGeneration();
+        const auto update = window->m_geometryUpdateGeneration;
+        const auto continuation = window->m_placementContinuationRevision;
+        const auto pending = client.pending(window);
+        const auto committed = window->frameGeometry();
+        const auto requested = window->moveResizeGeometry();
+        QCOMPARE(f.controller->setOwnedWidth(gen, owner, width), reason);
+        QCOMPARE(window->geometryRequestGeneration(), request);
+        QCOMPARE(window->m_geometryUpdateGeneration, update);
+        QCOMPARE(window->m_placementContinuationRevision, continuation);
+        QCOMPARE(client.pending(window), pending);
+        QVERIFY(exactFrame(leaf->relativeGeometry(), relativeBefore));
+        QVERIFY(exactFrame(window->m_transientOwnership->target, targetBefore));
+        QVERIFY(exactFrame(window->frameGeometry(), committed));
+        QVERIFY(exactFrame(window->moveResizeGeometry(), requested));
+        QVERIFY(relative.isEmpty() && absolute.isEmpty() && geometry.isEmpty());
+        QVERIFY(f.writer->ownsReservation(f.id, QString::number(f.generation)));
+        const auto after = f.writer->snapshot();
+        QCOMPARE(after.entries, writerBefore.entries);
+        QCOMPARE(after.mapRevision, writerBefore.mapRevision);
+        QCOMPARE(after.persistedRevision, writerBefore.persistedRevision);
+    };
+
+    quint64 *subject = nullptr;
+    quint64 saved = 0;
+    const auto restoreCounter = qScopeGuard([&]() {
+        if (subject) {
+            *subject = saved;
+        }
+    });
+    if (counter == 0) {
+        QVERIFY(client.pending(window));
+        refuse(Result::Busy, generation, window, 0.375);
+        QVERIFY(client.answerAll());
+        refuse(Result::StaleGeneration, generation + 1, window, 0.375);
+        refuse(Result::StaleGeneration, 0, window, 0.375);
+        refuse(Result::Ineligible, generation, nullptr, 0.375);
+        for (const auto width : {0.0, -0.125, std::nextafter(1.0, 2.0), std::numeric_limits<qreal>::infinity(),
+                                 std::numeric_limits<qreal>::quiet_NaN()}) {
+            refuse(Result::InvalidGeometry, generation, window, width);
+        }
+        // The existing managed frame remains feasible throughout; the candidates cross the
+        // client's actual constraints, not the already admitted target's.
+        client.shell->set_min_size(535, 120);
+        client.shell->set_max_size(800, 0);
+        client.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(Test::waylandSync());
+        refuse(Result::Ineligible, generation, window, 0.375);
+        refuse(Result::Ineligible, generation, window, 0.625);
+        client.shell->set_min_size(534, 120);
+        client.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(Test::waylandSync());
+    } else {
+        subject = counter == 1 ? &window->m_geometryRequestGeneration
+            : counter == 2     ? &window->m_geometryUpdateGeneration
+                               : &window->m_placementContinuationRevision;
+        saved = *subject;
+        // One placement write for the changed requested frame, plus headroom for a
+        // synchronous publication. The other preflights each reserve one generation.
+        *subject = std::numeric_limits<quint64>::max() - (counter == 3 ? 2 : 1);
+        refuse(Result::Refused, generation, window, 0.375);
+        --*subject;
+    }
+    QVERIFY(!client.configure->wait(30));
+    const auto request = window->geometryRequestGeneration();
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), Result::Accepted);
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QCOMPARE(relative.count(), 1);
+    QCOMPARE(absolute.count(), 1);
+    QCOMPARE(geometry.count(), 1);
+    QVERIFY(client.configure->wait());
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(534, 444));
+    if (subject) {
+        // Finish the request with ordinary headroom. The control tests allocation at the last
+        // possible value; a later configure commit has its own independent fence.
+        if (counter != 1) {
+            *subject = saved;
+        }
+        subject = nullptr;
+    }
+    QVERIFY(client.follow());
+    QVERIFY(exactFrame(window->frameGeometry(), QRectF(4, 4, 534, 444)));
+}
+
+void TestXdgShellWindow::testOwnedWidthRetry_data()
+{
+    QTest::addColumn<bool>("supersede");
+    QTest::newRow("wrong-size-commit") << false;
+    QTest::newRow("superseded-before-dispatch") << true;
+}
+
+void TestXdgShellWindow::testOwnedWidthRetry()
+{
+    QFETCH(bool, supersede);
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1, 0));
+    QVERIFY(publishedRestoreAdmit(&f, true, 1));
+    auto &client = f.client;
+    Window *window = client.window;
+    Tile *leaf = f.controller->tile();
+    const auto generation = f.controller->generation();
+    const auto request = window->geometryRequestGeneration();
+    const auto before = window->frameGeometry();
+    const auto writerBefore = f.writer->snapshot();
+    const RectF target(4, 4, 534, 444);
+    QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+    QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+    QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+
+    QObject callbacks;
+    int interceptions = 0;
+    Result nested = Result::InvalidContext;
+    if (supersede) {
+        connect(window, &Window::frameGeometryAboutToChange, &callbacks, [&]() {
+            ++interceptions;
+            QCOMPARE(window->geometryRequestGeneration(), request + 1);
+            QVERIFY(exactFrame(leaf->relativeGeometry(), QRectF(0, 0, 0.375, 0.5)));
+            QVERIFY(exactFrame(window->m_transientOwnership->target, target));
+            nested = f.controller->setOwnedWidth(generation, window, 0.625);
+            // Changes the fence without pushing geometry or replacing the saved floating record.
+            window->setGeometryRestore(RectF(11, 22, 333, 222));
+        }, Qt::SingleShotConnection);
+    }
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), supersede ? Result::Superseded : Result::Accepted);
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    quint32 olderSerial = 0;
+    if (supersede) {
+        QCOMPARE(interceptions, 1);
+        QCOMPARE(nested, Result::Busy);
+        QVERIFY(!client.pending(window));
+        QVERIFY(!client.configure->wait(30));
+        QVERIFY(exactFrame(window->frameGeometry(), before));
+        QVERIFY(exactFrame(window->moveResizeGeometry(), target));
+    } else {
+        QVERIFY(client.configure->wait());
+        olderSerial = client.configure->last().at(0).toUInt();
+        QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(534, 444));
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), Result::Busy);
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.625), Result::Busy);
+        QCOMPARE(window->geometryRequestGeneration(), request + 1);
+        client.shell->xdgSurface()->ack_configure(olderSerial);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(client.pending(window));
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.625), Result::Busy);
+        QCOMPARE(window->geometryRequestGeneration(), request + 1);
+        client.configure->clear();
+        client.toplevelConfigure->clear();
+        client.committed = QSize(494, 444);
+        Test::render(client.surface.get(), client.committed, Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(!client.pending(window));
+        QVERIFY(exactFrame(window->frameGeometry(), QRectF(4, 4, 494, 444)));
+        QVERIFY(exactFrame(window->moveResizeGeometry(), window->frameGeometry()));
+    }
+    QVERIFY(exactFrame(window->m_transientOwnership->target, target));
+    QVERIFY(exactFrame(window->m_transientOwnership->floating, f.floating));
+    QVERIFY(exactFrame(leaf->relativeGeometry(), QRectF(0, 0, 0.375, 0.5)));
+    QCOMPARE(relative.count(), 1);
+    QCOMPARE(absolute.count(), 1);
+    QCOMPARE(geometry.count(), 1);
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), Result::Accepted);
+    QCOMPARE(window->geometryRequestGeneration(), request + 2);
+    QVERIFY(client.configure->wait());
+    QVERIFY(client.configure->last().at(0).toUInt() != olderSerial);
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), QSize(534, 444));
+    QVERIFY(client.follow());
+    QVERIFY(!client.pending(window));
+    QVERIFY(exactFrame(window->frameGeometry(), target));
+    QCOMPARE(relative.count(), 1);
+    QCOMPARE(absolute.count(), 1);
+    QCOMPARE(geometry.count(), 1);
+    QVERIFY(f.writer->ownsReservation(f.id, QString::number(f.generation)));
+    QCOMPARE(window->m_transientOwnership->generation, f.generation);
+    QCOMPARE(f.writer->snapshot().entries, writerBefore.entries);
+    QCOMPARE(f.writer->snapshot().mapRevision, writerBefore.mapRevision);
+}
+
+void TestXdgShellWindow::testOwnedWidthInterruption_data()
+{
+    QTest::addColumn<int>("interrupt");
+    QTest::newRow("release-before-dispatch") << 0;
+    QTest::newRow("release-in-relative-notification") << 1;
+    QTest::newRow("clear-in-relative-notification") << 2;
+    QTest::newRow("controller-destroyed-in-relative-notification") << 3;
+    QTest::newRow("close-before-dispatch") << 4;
+}
+
+void TestXdgShellWindow::testOwnedWidthInterruption()
+{
+    QFETCH(int, interrupt);
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1, 0));
+    // Keep the hand-move control away from the output's snap zone.
+    const RectF start = interrupt == 0 ? RectF(0.125, 0.125, 0.5, 0.5) : RectF(0, 0, 0.5, 0.5);
+    QVERIFY(publishedRestoreAdmit(&f, true, 1, start));
+    auto &client = f.client;
+    auto controller = f.controller.get();
+    const QPointer<Window> window(client.window);
+    const QPointer<Tile> leaf(controller->tile());
+    const auto generation = controller->generation();
+    const auto request = window->geometryRequestGeneration();
+    const auto writer = f.writer->snapshot();
+    const auto initial = window->frameGeometry();
+    const RectF target(initial.x(), initial.y(), interrupt == 0 ? 536 : 534, initial.height());
+    QSignalSpy relative(leaf, &Tile::relativeGeometryChanged);
+    QSignalSpy absolute(leaf, &Tile::absoluteGeometryChanged);
+    QSignalSpy geometry(leaf, &Tile::windowGeometryChanged);
+    QObject callbacks;
+    const auto intervene = [&]() {
+        QCOMPARE(window->geometryRequestGeneration(), request + 1);
+        QVERIFY(exactFrame(window->m_transientOwnership->target, target));
+        switch (interrupt) {
+        case 0:
+        case 1:
+            window->revokeTransientOwnership(f.generation);
+            break;
+        case 2:
+            QCOMPARE(controller->clearTree(generation), Result::Accepted);
+            break;
+        case 3:
+            f.controller.reset();
+            break;
+        case 4:
+            window->setSkipCloseAnimation(true);
+            window->destroyWindow();
+            break;
+        }
+    };
+    if (interrupt == 0 || interrupt == 4) {
+        connect(window, &Window::frameGeometryAboutToChange, &callbacks, intervene, Qt::SingleShotConnection);
+    } else {
+        connect(leaf, &Tile::relativeGeometryChanged, &callbacks, intervene);
+    }
+    QCOMPARE(controller->setOwnedWidth(generation, window, 0.375), Result::Superseded);
+    QCOMPARE(relative.count(), 1);
+    QCOMPARE(absolute.count(), interrupt == 2 || interrupt == 3 ? 0 : 1);
+    QCOMPARE(geometry.count(), absolute.count());
+    QCOMPARE(bool(leaf), interrupt != 2 && interrupt != 3);
+    QCOMPARE(f.writer->snapshot().entries, writer.entries);
+    QCOMPARE(f.writer->snapshot().mapRevision, writer.mapRevision);
+    QCOMPARE(f.emissions.count(), 0);
+    if (interrupt == 4) {
+        QVERIFY(!window || window->isDeleted());
+        QVERIFY(!f.writer->isReserved(f.id));
+        return;
+    }
+    QVERIFY(window);
+    QCOMPARE(window->geometryRequestGeneration(), request + 1);
+    QVERIFY(!window->transientOwnershipIsCurrent(f.generation));
+    QVERIFY(!window->requestedTile());
+    QVERIFY(!window->tile());
+    QVERIFY(f.writer->ownsRestoringReservation(f.id, QString::number(f.generation)));
+    QCOMPARE(window->m_transientOwnership->generation, f.generation);
+    QVERIFY(exactFrame(window->m_transientOwnership->target, target));
+    QVERIFY(exactFrame(window->m_transientOwnership->floating, f.floating));
+    if (leaf) {
+        QCOMPARE(controller->generation(), generation);
+        QVERIFY(leaf->windows().isEmpty());
+        QVERIFY(exactFrame(leaf->relativeGeometry(), QRectF(start.x(), start.y(), 0.375, start.height())));
+    }
+    if (interrupt == 0) {
+        // No native resize was dispatched. Release still classifies the last allocated target
+        // as managed; it does not infer which frame should count from what actually committed.
+        QVERIFY(exactFrame(window->frameGeometry(), initial));
+        const auto placeByHand = [&](const RectF &frame) {
+            window->moveResize(frame);
+            QVERIFY(client.answerAll());
+            workspace()->slotWindowMove();
+            QVERIFY(window->isInteractiveMove());
+            for (auto key : {Qt::Key_Right, Qt::Key_Left}) {
+                window->keyPressEvent(key);
+                window->updateInteractiveMoveResize(Cursors::self()->mouse()->pos(), Qt::KeyboardModifiers());
+            }
+            window->keyPressEvent(Qt::Key_Enter);
+            QVERIFY(client.answerAll());
+            QVERIFY2(exactFrame(window->frameGeometry(), frame), frameText(window->frameGeometry()).constData());
+            QCOMPARE(window->m_transientOwnership->placedByUser, window->geometryRequestGeneration());
+        };
+        placeByHand(target);
+        QCOMPARE(window->settleReleasedTransientOwnership(f.token), Window::TransientSettleResult::AtManagedRectangle);
+        placeByHand(initial);
+        QCOMPARE(window->settleReleasedTransientOwnership(f.token), Window::TransientSettleResult::Settled);
+        QVERIFY(!f.writer->isReserved(f.id));
+        QCOMPARE(f.writer->snapshot().entries, writer.entries);
+    }
+}
+
+void TestXdgShellWindow::testOwnedWidthRestore_data()
+{
+    QTest::addColumn<int>("response");
+    QTest::newRow("late-width") << 0;
+    QTest::newRow("late-width-floating-size") << 1;
+    QTest::newRow("skip-width") << 2;
+    QTest::newRow("width-acked-before-untile") << 3;
+    QTest::newRow("late-width-after-tree-clear") << 4;
+    QTest::newRow("untile-after-wrong-size") << 5;
+    QTest::newRow("untile-after-retained-supersession") << 6;
+}
+
+void TestXdgShellWindow::testOwnedWidthRestore()
+{
+    QFETCH(int, response);
+    using Result = TransientTileController::Result;
+    PublishedRestoreFixture f;
+    QVERIFY(publishedRestoreShow(&f, 1, 0));
+    QVERIFY(publishedRestoreAdmit(&f, true, 1));
+    auto &client = f.client;
+    Window *window = client.window;
+    const auto generation = f.controller->generation();
+    quint32 widthSerial = 0;
+    const QSize widthSize(534, 444);
+    if (response == 6) {
+        connect(window, &Window::frameGeometryAboutToChange, f.context.get(), [window]() {
+            window->setGeometryRestore(RectF(11, 22, 333, 222));
+        }, Qt::SingleShotConnection);
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), Result::Superseded);
+        QVERIFY(!client.pending(window));
+        QVERIFY(!client.configure->wait(30));
+        QVERIFY(window->transientOwnershipIsCurrent(f.generation));
+    } else {
+        QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.375), Result::Accepted);
+        QVERIFY(client.configure->wait());
+        widthSerial = client.configure->last().at(0).toUInt();
+        QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), widthSize);
+    }
+    const auto widthRequest = window->geometryRequestGeneration();
+    if (response == 3) {
+        client.shell->xdgSurface()->ack_configure(widthSerial);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(client.pending(window));
+        QVERIFY(exactFrame(window->frameGeometry(), QRectF(4, 4, 714, 444)));
+    } else if (response == 5) {
+        client.shell->xdgSurface()->ack_configure(widthSerial);
+        Test::render(client.surface.get(), QSize(494, 444), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(!client.pending(window));
+        QVERIFY(exactFrame(window->frameGeometry(), QRectF(4, 4, 494, 444)));
+        QVERIFY(window->transientOwnershipIsCurrent(f.generation));
+    }
+    client.configure->clear();
+    client.toplevelConfigure->clear();
+    if (response == 4) {
+        QCOMPARE(f.controller->clearTree(generation), Result::Accepted);
+        client.shell->xdgSurface()->ack_configure(widthSerial);
+        Test::render(client.surface.get(), widthSize, Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->clientSize(), widthSize);
+        QCOMPARE(window->pos(), QPointF(4, 4));
+        QVERIFY(!window->requestedTile() && !window->tile());
+        QVERIFY(f.writer->ownsRestoringReservation(f.id, QString::number(f.generation)));
+        QCOMPARE(f.emissions.count(), 0);
+        QCOMPARE(f.writer->snapshot().entries, f.entries);
+        QVERIFY(exactFrame(window->m_transientOwnership->floating, f.floating));
+        return;
+    }
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(client.configure->wait());
+    const auto restoreSerial = client.configure->last().at(0).toUInt();
+    QVERIFY(restoreSerial != widthSerial);
+    QCOMPARE(client.toplevelConfigure->last().at(0).value<QSize>(), f.floatingBuffer);
+    const auto restoreRequest = window->geometryRequestGeneration();
+    QVERIFY(restoreRequest > widthRequest);
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, 0.625), Result::Busy);
+    QCOMPARE(window->geometryRequestGeneration(), restoreRequest);
+    publishedRestoreStep(&f, "restore issued");
+    if (response < 4 && response != 2) {
+        if (response != 3) {
+            client.shell->xdgSurface()->ack_configure(widthSerial);
+        }
+        Test::render(client.surface.get(), response == 1 ? f.floatingBuffer : widthSize, Qt::blue);
+        QVERIFY(Test::waylandSync());
+        publishedRestoreStep(&f, "width content committed while restore live");
+    }
+    const int completed = f.steps.size();
+    client.shell->xdgSurface()->ack_configure(restoreSerial);
+    Test::render(client.surface.get(), f.floatingBuffer, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    publishedRestoreStep(&f, "restore content committed");
+    const auto failures = publishedRestoreFailures(f, completed);
+    QVERIFY2(failures.isEmpty(), failures.constData());
 }
 
 void TestXdgShellWindow::testRestoreCompletionPublishedLateOwnedConfigure_data()
