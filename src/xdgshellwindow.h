@@ -357,7 +357,8 @@ private:
         quint64 generation;
         RectF managed;
         // The rectangle an owned exit returns to: maximize-area extents on the maximized axes, the
-        // managed extents elsewhere; exactly the managed rectangle when nothing is maximized.
+        // managed extents elsewhere; exactly the managed rectangle when nothing is maximized. An
+        // exit whose server decoration returns may take the owned target instead (setFullScreenOwned).
         RectF target;
         MaximizeMode maximizeMode;
         quint64 maximizeRevision;
