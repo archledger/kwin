@@ -405,6 +405,9 @@ QMatrix4x4 Window::inputTransformation() const
 {
     QMatrix4x4 m;
     m.translate(-m_bufferGeometry.x(), -m_bufferGeometry.y());
+    if (m_windowItem) {
+        m *= QMatrix4x4(m_windowItem->layoutTransitionInputTransform());
+    }
     return m;
 }
 
@@ -423,17 +426,20 @@ bool Window::hitTest(const QPointF &point) const
 
 QPointF Window::mapToFrame(const QPointF &point) const
 {
-    return point - frameGeometry().topLeft();
+    const QPointF committed = m_windowItem ? m_windowItem->layoutTransitionInputTransform().map(point) : point;
+    return committed - frameGeometry().topLeft();
 }
 
 QPointF Window::mapToLocal(const QPointF &point) const
 {
-    return point - bufferGeometry().topLeft();
+    const QPointF committed = m_windowItem ? m_windowItem->layoutTransitionInputTransform().map(point) : point;
+    return committed - bufferGeometry().topLeft();
 }
 
 QPointF Window::mapFromLocal(const QPointF &point) const
 {
-    return point + bufferGeometry().topLeft();
+    const QPointF committed = point + bufferGeometry().topLeft();
+    return m_windowItem ? m_windowItem->layoutTransitionInputTransform().inverted().map(committed) : committed;
 }
 
 bool Window::isLocalhost() const
@@ -3627,15 +3633,18 @@ Window::AssignmentGeometryRequest Window::requestMoveResizeForAssignment(RectF d
 Window::AssignmentGeometryRequest Window::requestMoveResizeForAssignment(TransientTileRequest &request, const TileAssignmentFence &before)
 {
     // The adoption target is a complete frame rectangle; it never inherits pending manual resize work.
-    return requestMoveResizeGuarded(request.m_target, MoveResizeMode::MoveResize, before, OwnedProvenance::forRequest(&request));
+    const auto controller = m_transientOwnership ? m_transientOwnership->controller.data() : nullptr;
+    const bool layoutTransition = controller && controller->m_layoutTransitionProvider == m_transientOwnership->provider
+        && controller->layoutTransitionTreeIsCurrent(controller->generation());
+    return requestMoveResizeGuarded(request.m_target, MoveResizeMode::MoveResize, before, OwnedProvenance::forRequest(&request), layoutTransition);
 }
 
-Window::AssignmentGeometryRequest Window::requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint)
+Window::AssignmentGeometryRequest Window::requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint, bool layoutTransition)
 {
-    return requestMoveResizeGuarded(desired, mode, before, OwnedProvenance::forOwnership(generation, std::move(constraint)));
+    return requestMoveResizeGuarded(desired, mode, before, OwnedProvenance::forOwnership(generation, std::move(constraint)), layoutTransition);
 }
 
-Window::AssignmentGeometryRequest Window::requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned)
+Window::AssignmentGeometryRequest Window::requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned, bool layoutTransition)
 {
     ref();
     const auto lifetime = qScopeGuard([this]() {
@@ -3683,13 +3692,13 @@ Window::AssignmentGeometryRequest Window::requestMoveResizeGuarded(RectF desired
     request.requestGeneration = generation;
     switch (owned.kind) {
     case OwnedProvenance::Kind::Request:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.request->m_ownerGeneration, 0};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.request->m_ownerGeneration, 0, layoutTransition};
         break;
     case OwnedProvenance::Kind::Ownership:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.ownership, 0};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.ownership, 0, layoutTransition};
         break;
     case OwnedProvenance::Kind::Restoration:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Restoration, generation, owned.ownership, owned.restoreSequence};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Restoration, generation, owned.ownership, owned.restoreSequence, layoutTransition};
         break;
     case OwnedProvenance::Kind::None:
     case OwnedProvenance::Kind::Operation:
@@ -4195,7 +4204,7 @@ bool Window::hasAutomaticStackPlacement() const
     return m_geometryRequestOrigin.kind == GeometryRequestOrigin::Kind::StackPlacement;
 }
 
-void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin)
+void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin, quint64 layoutTransitionTree, const QUuid &layoutRestoreProvider)
 {
     // Public geometry intent: a native request in flight is cancelled, never inherited.
     cancelTransientRequest();
@@ -4211,7 +4220,7 @@ void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryR
         mode = MoveResizeMode::MoveResize;
     }
     const auto generation = ++m_geometryRequestGeneration;
-    m_geometryRequestOrigin = {origin, generation, 0, 0};
+    m_geometryRequestOrigin = {origin, generation, 0, 0, layoutTransitionTree != 0 || !layoutRestoreProvider.isNull(), layoutTransitionTree, layoutRestoreProvider};
     m_geometryResizePending = (uint(mode) & uint(MoveResizeMode::Resize)) != 0;
     const auto finish = qScopeGuard([this, generation]() {
         // An obsolete stack frame must not clear a newer request's pending submission.
@@ -5281,7 +5290,7 @@ Window::TransientRestoreClaim Window::claimTransientRestore(quint64 generation)
     return claimTransientRestoreWithState(generation, false, false, transientRestoreStateConstraint(m_transientOwnership->floating, false, true));
 }
 
-Window::TransientRestoreConsumption Window::consumeExplicitUntileOrRestore()
+Window::TransientRestoreConsumption Window::consumeExplicitUntileOrRestore(bool layoutTransition)
 {
     if (!m_transientOwnership) {
         return TransientRestoreConsumption::NotOwned;
@@ -5309,7 +5318,7 @@ Window::TransientRestoreConsumption Window::consumeExplicitUntileOrRestore()
         }
         return TransientRestoreConsumption::NoStart;
     }
-    const auto request = requestTransientRestore(std::move(claim));
+    const auto request = requestTransientRestore(std::move(claim), layoutTransition);
     if (request.result.outcome == AssignmentStepOutcome::AppliedCurrent) {
         return TransientRestoreConsumption::RestoreStarted;
     }
@@ -5446,7 +5455,7 @@ Window::ConfigurePlacementPolicy Window::configurePlacementPolicy(const Geometry
     if (isDeleted()) {
         return ConfigurePlacementPolicy::ContentOnly;
     }
-    if (origin.kind == GeometryRequestOrigin::Kind::StackPlacement
+    if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.kind == GeometryRequestOrigin::Kind::LayoutStackRestore)
         && origin != m_geometryRequestOrigin) {
         // Late automatic content may arrive, but the newer request has placement authority.
         return ConfigurePlacementPolicy::ContentOnly;
@@ -5551,7 +5560,7 @@ Window::AssignmentStepResult Window::normalizeTransientRestore(AssignmentStepRes
     return continuation;
 }
 
-Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientRestoreClaim claim)
+Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientRestoreClaim claim, bool layoutTransition)
 {
     AssignmentGeometryRequest request;
     const auto generation = claim.ownershipGeneration;
@@ -5589,7 +5598,7 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
             && transientRestoreOperationIsCurrent(generation, sequence)) {
             m_transientOwnership->restoreAttempt->stage = TransientRestoreStage::Dispatching;
             m_transientOwnership->restoreAttempt->settledConfigure = settledConfigureStamp();
-            request = requestMoveResizeGuarded(target, MoveResizeMode::MoveResize, *normalized.checkpoint, normalized.owned);
+            request = requestMoveResizeGuarded(target, MoveResizeMode::MoveResize, *normalized.checkpoint, normalized.owned, layoutTransition);
         } else {
             request.result = std::move(normalized);
         }

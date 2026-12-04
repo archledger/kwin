@@ -1416,7 +1416,7 @@ public:
         RestoreInFlight,
         NoStart,
     };
-    TransientRestoreConsumption consumeExplicitUntileOrRestore();
+    TransientRestoreConsumption consumeExplicitUntileOrRestore(bool layoutTransition = false);
     /**
      * The end of a released record that no explicit restoration will complete. A release that
      * is not the explicit restore is detach-only: the window stays where it stands and its
@@ -1744,6 +1744,7 @@ Q_SIGNALS:
     void opacityChanged(KWin::Window *window, qreal oldOpacity);
     void damaged(KWin::Window *window);
     void inputTransformationChanged();
+    void layoutTransitionRequested(const KWin::RectF &previous, const KWin::RectF &accepted);
     void closed();
     /*!
      * Emitted whenever the Window's screen changes. This can happen either in consequence to
@@ -1881,6 +1882,7 @@ private:
             Unclassified,
             Ordinary,
             StackPlacement,
+            LayoutStackRestore,
             OwnedGeometry,
             Restoration,
         };
@@ -1888,6 +1890,9 @@ private:
         quint64 geometryGeneration = 0;
         quint64 ownershipGeneration = 0;
         quint64 restoreSequence = 0;
+        bool layoutTransition = false;
+        quint64 layoutTransitionTree = 0;
+        QUuid layoutRestoreProvider{};
         bool operator==(const GeometryRequestOrigin &) const = default;
     };
     enum class ConfigurePlacementPolicy {
@@ -2293,7 +2298,7 @@ private:
     virtual AssignmentStepResult normalizeTransientRestore(AssignmentStepResult continuation, quint64 generation, quint64 sequence);
     // Consumes the original claim continuation, not a newly sampled fence. A matching request
     // is attempted at most once; a duplicate cannot cancel the original. No completion is implied.
-    [[nodiscard]] AssignmentGeometryRequest requestTransientRestore(TransientRestoreClaim claim);
+    [[nodiscard]] AssignmentGeometryRequest requestTransientRestore(TransientRestoreClaim claim, bool layoutTransition = false);
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
@@ -2463,7 +2468,7 @@ protected:
         MoveResize = Move | Resize,
     };
     virtual void moveResizeInternal(const RectF &rect, MoveResizeMode mode) = 0;
-    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin = GeometryRequestOrigin::Kind::Ordinary);
+    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin = GeometryRequestOrigin::Kind::Ordinary, quint64 layoutTransitionTree = 0, const QUuid &layoutRestoreProvider = {});
     bool geometryRequestIsCurrent(quint64 generation) const;
     void geometryResizeSubmitted(quint64 generation);
     bool transientGeometryRequestIsCurrent(quint64 generation) const;
@@ -2526,8 +2531,8 @@ private:
     [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForAssignment(TransientTileRequest &request, const TileAssignmentFence &before);
     // An owner acting on its own placement passes its ownership generation; the rectangle is the
     // caller's complete frame target and is dispatched as given.
-    [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint = {});
-    AssignmentGeometryRequest requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned);
+    [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint = {}, bool layoutTransition = false);
+    AssignmentGeometryRequest requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned, bool layoutTransition = false);
 
 protected:
     /*!

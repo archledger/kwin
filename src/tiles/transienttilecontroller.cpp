@@ -575,7 +575,8 @@ TransientTileController::OwnedWidthResult TransientTileController::resizeOwnedWi
         return mutation.current(leaf) && m_ownershipGeneration == owner && admissionCurrent(window, generation)
             && sameFrame(window->m_transientOwnership->target, target) && sameFrame(leaf->relativeGeometry(), relative);
     };
-    const auto request = window->requestMoveResizeForOwnership(target, Window::MoveResizeMode::MoveResize, fence, owner, current);
+    const bool layoutTransition = provider && *provider == m_layoutTransitionProvider;
+    const auto request = window->requestMoveResizeForOwnership(target, Window::MoveResizeMode::MoveResize, fence, owner, current, layoutTransition);
     if (request.requestGeneration == 0) {
         // No callback has run, so both staged fields still belong to this operation.
         leaf->m_relativeGeometry = oldRelative;
@@ -617,6 +618,7 @@ TransientTileController::Result TransientTileController::clearTree(quint64 gener
 
 void TransientTileController::resetTree()
 {
+    m_layoutTransitionProvider = {};
     if (m_manager && m_root) {
         m_manager->unregisterTransientRoot(m_desktop, m_root, this, m_generation);
     }
@@ -705,6 +707,64 @@ bool TransientTileController::admissionCurrent(Window *window, quint64 generatio
             && window->m_transientOwnership->writer->ownsReservation(window->internalId(), QString::number(m_ownershipGeneration)));
 }
 
+bool TransientTileController::enableLayoutTransitions(quint64 generation, const QUuid &provider)
+{
+    const auto writer = workspace()->placementWriter();
+    if (!m_root || !m_tile || m_mutating || m_shuttingDown || generation != m_generation
+        || !writer || !writer->isProviderRegistered(provider)
+        || (m_window && (!m_window->m_transientOwnership || m_window->m_transientOwnership->provider != provider || !admissionCurrent(m_window, generation)))) {
+        return false;
+    }
+    m_layoutTransitionProvider = provider;
+    return true;
+}
+
+bool TransientTileController::layoutTransitionTreeIsCurrent(quint64 generation) const
+{
+    const auto writer = workspace()->placementWriter();
+    return generation > 0 && generation == m_generation && m_membershipPublished && !m_shuttingDown
+        && writer && writer->isProviderRegistered(m_layoutTransitionProvider) && admissionCurrent(m_window, generation);
+}
+
+bool TransientTileController::restoreLayoutMasterWindow(quint64 generation, Window *window, const QUuid &provider)
+{
+    if (!window || window != m_window || provider != m_layoutTransitionProvider || !layoutTransitionTreeIsCurrent(generation)) {
+        return false;
+    }
+    window->ref();
+    const auto lifetime = qScopeGuard([window]() {
+        window->unref();
+    });
+    window->consumeExplicitUntileOrRestore(true);
+    if (!window->isDeleted()) {
+        workspace()->raiseWindow(window);
+        if (!window->isDeleted()) {
+            workspace()->requestFocus(window);
+        }
+    }
+    return true;
+}
+
+bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Window *window, const RectF &frame, const QUuid &provider)
+{
+    if (!window || window->isDeleted() || window == m_window || provider != m_layoutTransitionProvider
+        || !layoutTransitionTreeIsCurrent(generation)
+        || !window->hasAutomaticStackPlacement() || window->m_geometryRequestOrigin.layoutTransitionTree != generation
+        || window->geometryRequestGeneration() == std::numeric_limits<quint64>::max()
+        || window->desktops() != QList<VirtualDesktop *>{m_desktop}
+        || window->moveResizeOutput() != m_manager->output()
+        || window->isInteractiveMoveResize() || frame.isEmpty()) {
+        return false;
+    }
+    for (qreal value : {frame.x(), frame.y(), frame.width(), frame.height()}) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    window->performMoveResize(frame, Window::MoveResizeMode::MoveResize, Window::GeometryRequestOrigin::Kind::LayoutStackRestore, 0, provider);
+    return true;
+}
+
 TransientTileController::Result TransientTileController::placeStackWindow(quint64 generation, Window *window, const RectF &cell,
                                                                           const QUuid &provider)
 {
@@ -744,7 +804,8 @@ TransientTileController::Result TransientTileController::placeStackWindow(quint6
     const auto master = m_window;
     const auto ownership = m_ownershipGeneration;
     QPointer<Window> guard(window);
-    window->performMoveResize(cell, Window::MoveResizeMode::MoveResize, Window::GeometryRequestOrigin::Kind::StackPlacement);
+    const quint64 motionTree = provider == m_layoutTransitionProvider ? generation : 0;
+    window->performMoveResize(cell, Window::MoveResizeMode::MoveResize, Window::GeometryRequestOrigin::Kind::StackPlacement, motionTree);
     // Geometry notifications may end the tree or place a newer cell. Check the admitted
     // tree as well as the request, without blocking teardown or same-tree placements.
     if (!controller || !guard || !guard->geometryRequestIsCurrent(before + 1) || !guard->hasAutomaticStackPlacement()

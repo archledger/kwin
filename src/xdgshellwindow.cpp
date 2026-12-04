@@ -21,6 +21,8 @@
 #include "killprompt.h"
 #include "placement.h"
 #include "tiles/tilemanager.h"
+#include "tiles/transientplacementwriter.h"
+#include "tiles/transienttilecontroller.h"
 #include "virtualdesktops.h"
 #include "wayland/appmenu.h"
 #include "wayland/clientconnection.h"
@@ -358,6 +360,7 @@ QSizeF XdgSurfaceWindow::requestedDeviceClientSize(const QSizeF &frameSize, qrea
 void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode, AssignmentGeometryRequest *guarded)
 {
     const auto generation = geometryRequestGeneration();
+    const auto origin = m_geometryRequestOrigin;
     const auto current = [&]() {
         if (!geometryRequestIsCurrent(generation) || !transientGeometryRequestIsCurrent(generation)) {
             return false;
@@ -392,6 +395,8 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
         if (roundedRequestedClientSize == roundedClientSize) {
             const RectF snappedRect = RectF(rect.topLeft(), nextClientSizeToFrameSize(snapToPixels(roundedClientSize, nextTargetScale())));
             const RectF target = m_configureGravity.apply(snappedRect, rect);
+            const RectF previousFrame = m_frameGeometry;
+            const auto previousUpdate = m_geometryUpdateGeneration;
             if (guarded) {
                 refreshStackContentOrigin();
                 publishForAssignment(target, *guarded);
@@ -419,6 +424,9 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
                 }
                 refreshStackContentOrigin();
                 updateGeometry(target);
+            }
+            if (current()) {
+                notifyAcceptedLayoutTransition(origin, previousFrame, target, previousUpdate);
             }
         } else {
             scheduleConfigure();
@@ -460,6 +468,48 @@ void XdgSurfaceWindow::publishForAssignment(const RectF &rect, AssignmentGeometr
     }
     request.dispatch = AssignmentRequestDispatch::Published;
     updateGeometryInternal(rect, &request.result);
+}
+
+void XdgSurfaceWindow::notifyAcceptedLayoutTransition(const GeometryRequestOrigin &origin, const RectF &previous, const RectF &accepted, quint64 previousUpdate)
+{
+    if (!origin.layoutTransition || previous == accepted || m_geometryUpdateGeneration != previousUpdate + 1
+        || !geometryRequestIsCurrent(origin.geometryGeneration) || m_geometryRequestOrigin != origin
+        || m_frameGeometry != accepted || !readyForPainting() || isInteractiveMoveResize()
+        || isFullScreen() || isRequestedFullScreen()
+        || requestedMaximizeMode() != MaximizeRestore || maximizeMode() != MaximizeRestore) {
+        return;
+    }
+    switch (origin.kind) {
+    case GeometryRequestOrigin::Kind::StackPlacement: {
+        const auto controller = workspace()->transientTileController();
+        if (!controller || !controller->layoutTransitionTreeIsCurrent(origin.layoutTransitionTree)) {
+            return;
+        }
+        break;
+    }
+    case GeometryRequestOrigin::Kind::LayoutStackRestore: {
+        const auto writer = workspace()->placementWriter();
+        if (!writer || !writer->isProviderRegistered(origin.layoutRestoreProvider)) {
+            return;
+        }
+        break;
+    }
+    case GeometryRequestOrigin::Kind::Restoration:
+        if (!transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)
+            || !transientProviderIsCurrent(*m_transientOwnership)) {
+            return;
+        }
+        break;
+    case GeometryRequestOrigin::Kind::OwnedGeometry:
+        if (!transientOwnershipIsCurrent(origin.ownershipGeneration)) {
+            return;
+        }
+        break;
+    case GeometryRequestOrigin::Kind::Unclassified:
+    case GeometryRequestOrigin::Kind::Ordinary:
+        return;
+    }
+    Q_EMIT layoutTransitionRequested(previous, accepted);
 }
 
 RectF XdgSurfaceWindow::frameRectToBufferRect(const RectF &rect) const
@@ -1018,6 +1068,7 @@ void XdgToplevelWindow::handleRoleCommit()
         && samePixels(frameGeometry, placement->bounds, targetScale())) {
         frameGeometry = placement->bounds;
     }
+    const bool matchesLayoutTarget = origin.layoutTransition && placement && frameGeometry == placement->bounds;
 
     // A suspended toplevel can acknowledge a resize with a state-only commit while retaining
     // its current content size. Keep the ordinary requested size so resuming can configure
@@ -1037,9 +1088,19 @@ void XdgToplevelWindow::handleRoleCommit()
         frameGeometry.moveTopLeft(pos());
     }
 
+    const RectF previousFrame = m_frameGeometry;
+    const auto previousUpdate = m_geometryUpdateGeneration;
     updateGeometry(frameGeometry);
     if (!configureCommitIsCurrent(generation)) {
         return;
+    }
+    // A state-only commit, a mismatched buffer, or a geometry callback which issued a
+    // newer request did not accept the target of this layout operation.
+    if (synchronized && matchesLayoutTarget && !fullscreen) {
+        notifyAcceptedLayoutTransition(origin, previousFrame, frameGeometry, previousUpdate);
+        if (!configureCommitIsCurrent(generation)) {
+            return;
+        }
     }
 
     if (!content) {

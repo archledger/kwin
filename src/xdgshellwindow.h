@@ -99,6 +99,7 @@ protected:
     // The committed frame as the requested geometry, once nothing is pending (6.8's rule) and only
     // under the Synchronize policy; false when that synchronization was refused or superseded.
     bool synchronizeCommittedGeometry(const RectF &rect, const GeometryRequestOrigin &origin, quint64 generation);
+    void notifyAcceptedLayoutTransition(const GeometryRequestOrigin &origin, const RectF &previous, const RectF &accepted, quint64 previousUpdate);
 
     void handleConfigureAcknowledged(quint32 serial);
     void handleCommit();

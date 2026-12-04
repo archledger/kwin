@@ -43,15 +43,12 @@ class TouchPoint : public QObject
 public:
     TouchPoint(qint32 id, quint32 serial, SurfaceInterface *surface, SeatInterface *seat);
 
-    void setSurfacePosition(const QPointF &offset);
-
     qint32 id;
     quint32 serial = 0;
     QPointer<ClientConnection> client;
     QPointer<SurfaceInterface> surface;
     SeatInterface *seat = nullptr;
     QPointF position;
-    QPointF offset;
     QMatrix4x4 transformation;
 };
 
@@ -203,6 +200,7 @@ public:
      * Sends a pointer motion event to the focused pointer surface.
      */
     void notifyPointerMotion(const QPointF &pos);
+    void refreshPointerPosition();
     /**
      * Updates the global pointer @p pos.
      *
@@ -542,6 +540,7 @@ public:
     ///@{
     TouchInterface *touch() const;
     TouchPoint *notifyTouchDown(SurfaceInterface *surface, const QPointF &surfacePosition, qint32 id, const QPointF &globalPosition);
+    TouchPoint *notifyTouchDown(SurfaceInterface *surface, const QMatrix4x4 &transformation, qint32 id, const QPointF &globalPosition);
     void notifyTouchUp(qint32 id);
     void notifyTouchMotion(qint32 id, const QPointF &globalPosition);
     void notifyTouchFrame();
