@@ -3692,17 +3692,17 @@ Window::AssignmentGeometryRequest Window::requestMoveResizeGuarded(RectF desired
     request.requestGeneration = generation;
     switch (owned.kind) {
     case OwnedProvenance::Kind::Request:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.request->m_ownerGeneration, 0, layoutTransition};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, layoutTransition, generation, {{owned.request->m_ownerGeneration, 0}}};
         break;
     case OwnedProvenance::Kind::Ownership:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, generation, owned.ownership, 0, layoutTransition};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::OwnedGeometry, layoutTransition, generation, {{owned.ownership, 0}}};
         break;
     case OwnedProvenance::Kind::Restoration:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Restoration, generation, owned.ownership, owned.restoreSequence, layoutTransition};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Restoration, layoutTransition, generation, {{owned.ownership, owned.restoreSequence}}};
         break;
     case OwnedProvenance::Kind::None:
     case OwnedProvenance::Kind::Operation:
-        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Ordinary, generation, 0, 0};
+        m_geometryRequestOrigin = {GeometryRequestOrigin::Kind::Ordinary, false, generation};
         break;
     }
     m_geometryResizePending = (uint(mode) & uint(MoveResizeMode::Resize)) != 0;
@@ -4204,7 +4204,12 @@ bool Window::hasAutomaticStackPlacement() const
     return m_geometryRequestOrigin.kind == GeometryRequestOrigin::Kind::StackPlacement;
 }
 
-void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin, quint64 layoutTransitionTree, const QUuid &layoutRestoreProvider)
+void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin)
+{
+    performMoveResize(rect, mode, GeometryRequestOrigin{origin});
+}
+
+void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin origin)
 {
     // Public geometry intent: a native request in flight is cancelled, never inherited.
     cancelTransientRequest();
@@ -4220,7 +4225,8 @@ void Window::performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryR
         mode = MoveResizeMode::MoveResize;
     }
     const auto generation = ++m_geometryRequestGeneration;
-    m_geometryRequestOrigin = {origin, generation, 0, 0, layoutTransitionTree != 0 || !layoutRestoreProvider.isNull(), layoutTransitionTree, layoutRestoreProvider};
+    origin.geometryGeneration = generation;
+    m_geometryRequestOrigin = origin;
     m_geometryResizePending = (uint(mode) & uint(MoveResizeMode::Resize)) != 0;
     const auto finish = qScopeGuard([this, generation]() {
         // An obsolete stack frame must not clear a newer request's pending submission.
@@ -5290,6 +5296,11 @@ Window::TransientRestoreClaim Window::claimTransientRestore(quint64 generation)
     return claimTransientRestoreWithState(generation, false, false, transientRestoreStateConstraint(m_transientOwnership->floating, false, true));
 }
 
+Window::TransientRestoreConsumption Window::consumeExplicitUntileOrRestore()
+{
+    return consumeExplicitUntileOrRestore(false);
+}
+
 Window::TransientRestoreConsumption Window::consumeExplicitUntileOrRestore(bool layoutTransition)
 {
     if (!m_transientOwnership) {
@@ -5474,7 +5485,7 @@ Window::ConfigurePlacementPolicy Window::configurePlacementPolicy(const Geometry
         return ConfigurePlacementPolicy::Synchronize;
     }
     if (origin.kind == GeometryRequestOrigin::Kind::Restoration
-        && transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)) {
+        && transientRestoreRequestIsCurrent(origin.authority.ownership.generation, origin.authority.ownership.restoreSequence)) {
         return ConfigurePlacementPolicy::PlacementOnly;
     }
     return ConfigurePlacementPolicy::ContentOnly;
@@ -5669,7 +5680,7 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
     if (origin.kind != GeometryRequestOrigin::Kind::Restoration
         || !origin.geometryGeneration || origin.geometryGeneration != m_geometryRequestGeneration
         || origin != m_geometryRequestOrigin
-        || !transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)) {
+        || !transientRestoreRequestIsCurrent(origin.authority.ownership.generation, origin.authority.ownership.restoreSequence)) {
         // A published restoration's boundary is also a plain commit of the settled content it was
         // published over. Published over content still being applied, or once the client applies
         // any other configure (even an older one with a current origin), only the restoration's

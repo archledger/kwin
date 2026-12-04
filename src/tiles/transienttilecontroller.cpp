@@ -749,7 +749,7 @@ bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Windo
 {
     if (!window || window->isDeleted() || window == m_window || provider != m_layoutTransitionProvider
         || !layoutTransitionTreeIsCurrent(generation)
-        || !window->hasAutomaticStackPlacement() || window->m_geometryRequestOrigin.layoutTransitionTree != generation
+        || window->m_geometryRequestOrigin.layoutTreeGeneration() != generation
         || window->geometryRequestGeneration() == std::numeric_limits<quint64>::max()
         || window->desktops() != QList<VirtualDesktop *>{m_desktop}
         || window->moveResizeOutput() != m_manager->output()
@@ -761,7 +761,8 @@ bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Windo
             return false;
         }
     }
-    window->performMoveResize(frame, Window::MoveResizeMode::MoveResize, Window::GeometryRequestOrigin::Kind::LayoutStackRestore, 0, provider);
+    window->performMoveResize(frame, Window::MoveResizeMode::MoveResize,
+                              Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::LayoutStackRestore, true, 0, {.provider = provider}});
     return true;
 }
 
@@ -805,7 +806,8 @@ TransientTileController::Result TransientTileController::placeStackWindow(quint6
     const auto ownership = m_ownershipGeneration;
     QPointer<Window> guard(window);
     const quint64 motionTree = provider == m_layoutTransitionProvider ? generation : 0;
-    window->performMoveResize(cell, Window::MoveResizeMode::MoveResize, Window::GeometryRequestOrigin::Kind::StackPlacement, motionTree);
+    window->performMoveResize(cell, Window::MoveResizeMode::MoveResize,
+                              Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::StackPlacement, motionTree != 0, 0, {{motionTree, 0}}});
     // Geometry notifications may end the tree or place a newer cell. Check the admitted
     // tree as well as the request, without blocking teardown or same-tree placements.
     if (!controller || !guard || !guard->geometryRequestIsCurrent(before + 1) || !guard->hasAutomaticStackPlacement()

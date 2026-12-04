@@ -1416,7 +1416,7 @@ public:
         RestoreInFlight,
         NoStart,
     };
-    TransientRestoreConsumption consumeExplicitUntileOrRestore(bool layoutTransition = false);
+    TransientRestoreConsumption consumeExplicitUntileOrRestore();
     /**
      * The end of a released record that no explicit restoration will complete. A release that
      * is not the explicit restore is detach-only: the window stays where it stands and its
@@ -1744,7 +1744,6 @@ Q_SIGNALS:
     void opacityChanged(KWin::Window *window, qreal oldOpacity);
     void damaged(KWin::Window *window);
     void inputTransformationChanged();
-    void layoutTransitionRequested(const KWin::RectF &previous, const KWin::RectF &accepted);
     void closed();
     /*!
      * Emitted whenever the Window's screen changes. This can happen either in consequence to
@@ -1860,6 +1859,7 @@ Q_SIGNALS:
     void borderRadiusChanged();
     void excludeFromCaptureChanged();
     void decorationPolicyChanged();
+    void layoutTransitionRequested(const KWin::RectF &previous, const KWin::RectF &accepted);
 
 private:
     friend class TileAssignmentFence;
@@ -1882,18 +1882,40 @@ private:
             Unclassified,
             Ordinary,
             StackPlacement,
-            LayoutStackRestore,
             OwnedGeometry,
             Restoration,
+            LayoutStackRestore,
+        };
+        struct Ownership
+        {
+            quint64 generation = 0;
+            quint64 restoreSequence = 0;
+            bool operator==(const Ownership &) const = default;
+        };
+        union Authority {
+            Ownership ownership = {};
+            QUuid provider;
         };
         Kind kind = Kind::Unclassified;
-        quint64 geometryGeneration = 0;
-        quint64 ownershipGeneration = 0;
-        quint64 restoreSequence = 0;
         bool layoutTransition = false;
-        quint64 layoutTransitionTree = 0;
-        QUuid layoutRestoreProvider{};
-        bool operator==(const GeometryRequestOrigin &) const = default;
+        quint64 geometryGeneration = 0;
+        // An explicit stack restore outlives the tree. Keep its provider in the same
+        // storage used for other placements' generations to preserve Window's layout.
+        Authority authority = {};
+
+        quint64 layoutTreeGeneration() const
+        {
+            return kind == Kind::StackPlacement ? authority.ownership.generation : 0;
+        }
+
+        bool operator==(const GeometryRequestOrigin &other) const
+        {
+            if (kind != other.kind || geometryGeneration != other.geometryGeneration || layoutTransition != other.layoutTransition) {
+                return false;
+            }
+            return kind == Kind::LayoutStackRestore ? authority.provider == other.authority.provider
+                                                    : authority.ownership == other.authority.ownership;
+        }
     };
     enum class ConfigurePlacementPolicy {
         ContentOnly,
@@ -2299,6 +2321,7 @@ private:
     // Consumes the original claim continuation, not a newly sampled fence. A matching request
     // is attempted at most once; a duplicate cannot cancel the original. No completion is implied.
     [[nodiscard]] AssignmentGeometryRequest requestTransientRestore(TransientRestoreClaim claim, bool layoutTransition = false);
+    TransientRestoreConsumption consumeExplicitUntileOrRestore(bool layoutTransition);
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
@@ -2468,7 +2491,7 @@ protected:
         MoveResize = Move | Resize,
     };
     virtual void moveResizeInternal(const RectF &rect, MoveResizeMode mode) = 0;
-    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin = GeometryRequestOrigin::Kind::Ordinary, quint64 layoutTransitionTree = 0, const QUuid &layoutRestoreProvider = {});
+    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin::Kind origin = GeometryRequestOrigin::Kind::Ordinary);
     bool geometryRequestIsCurrent(quint64 generation) const;
     void geometryResizeSubmitted(quint64 generation);
     bool transientGeometryRequestIsCurrent(quint64 generation) const;
@@ -2525,6 +2548,7 @@ protected:
     virtual void publishRequestedTileForAssignment(AssignmentStepResult *carrier);
 
 private:
+    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin origin);
     // Declared after MoveResizeMode; they belong with the private guarded entries above. The owned
     // form takes the exact active native request and derives its target and mode from it.
     [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForAssignment(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before);

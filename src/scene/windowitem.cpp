@@ -18,6 +18,7 @@
 #include "scene/surfaceitem_wayland.h"
 #include "virtualdesktops.h"
 #include "wayland/seat.h"
+#include "wayland/surface.h"
 #include "wayland_server.h"
 #include "window.h"
 #include "workspace.h"
@@ -38,23 +39,39 @@ namespace KWin
 namespace
 {
 
+QTransform layoutPaintTransform(const RectF &shown, const RectF &committed)
+{
+    return QTransform(shown.width() / committed.width(), 0, 0, shown.height() / committed.height(),
+                      shown.x() - committed.x(), shown.y() - committed.y());
+}
+
 // Use the same output acknowledgement as Wayland presentation feedback. Predicted or
 // discarded frames must not move the click target on their own.
 class LayoutPresentationFeedback : public PresentationFeedback
 {
 public:
-    explicit LayoutPresentationFeedback(std::function<void(std::chrono::nanoseconds)> update)
+    LayoutPresentationFeedback(std::function<void(std::chrono::nanoseconds)> update, std::function<void()> dropped)
         : m_update(std::move(update))
+        , m_dropped(std::move(dropped))
     {
+    }
+
+    ~LayoutPresentationFeedback() override
+    {
+        if (m_dropped) {
+            m_dropped();
+        }
     }
 
     void presented(OutputFrame *, std::chrono::nanoseconds timestamp, PresentationMode, PresentationFeedbackFlags) override
     {
+        m_dropped = {};
         m_update(timestamp);
     }
 
 private:
     std::function<void(std::chrono::nanoseconds)> m_update;
+    std::function<void()> m_dropped;
 };
 
 } // namespace
@@ -75,9 +92,19 @@ WindowItem::WindowItem(Window *window, Item *parent)
 
     connect(window, &Window::layoutTransitionRequested, this, &WindowItem::startLayoutTransition);
     connect(window, &Window::interactiveMoveResizeStarted, this, &WindowItem::finishLayoutTransition);
+    connect(window, &Window::maximizedAboutToChange, this, &WindowItem::finishLayoutTransition);
+    connect(window, &Window::frameGeometryAboutToChange, this, [this]() {
+        if (m_layoutTransition && m_window->isRequestedFullScreen()) {
+            finishLayoutTransition();
+        }
+    });
     connect(window, &Window::fullScreenChanged, this, &WindowItem::finishLayoutTransition);
     connect(window, &Window::maximizedChanged, this, &WindowItem::finishLayoutTransition);
     connect(window, &Window::outputChanged, this, &WindowItem::finishLayoutTransition);
+    connect(window, &Window::nextTargetScaleChanged, this, &WindowItem::finishLayoutTransition);
+    connect(window, &Window::targetScaleChanged, this, &WindowItem::finishLayoutTransition);
+    connect(workspace(), &Workspace::outputsChanged, this, &WindowItem::finishLayoutTransition);
+    connect(waylandServer()->seat(), &SeatInterface::dragStarted, this, &WindowItem::finishLayoutTransition);
     const auto animationSpeedChanged = [this]() {
         if (!(options->animationTimeFactor() > 0)) {
             finishLayoutTransition();
@@ -125,8 +152,11 @@ bool WindowItem::canAnimateLayout() const
     return isVisible() && !m_window->isDeleted() && !m_window->isInteractiveMove()
         && !m_window->isInteractiveResize() && m_window->isOnCurrentDesktop()
         && m_window->isOnCurrentActivity() && !m_window->isMinimized()
-        && !m_window->isFullScreen() && m_window->maximizeMode() == MaximizeRestore
-        && (!effects || !effects->activeFullScreenEffect());
+        && !m_window->isHidden() && !m_window->isHiddenByShowDesktop()
+        && !m_window->isFullScreen() && !m_window->isRequestedFullScreen()
+        && m_window->maximizeMode() == MaximizeRestore && m_window->requestedMaximizeMode() == MaximizeRestore
+        && !hasEffects() && (!effects || !effects->activeFullScreenEffect())
+        && !waylandServer()->seat()->isDrag();
 }
 
 void WindowItem::startLayoutTransition(const RectF &previous, const RectF &accepted)
@@ -136,6 +166,14 @@ void WindowItem::startLayoutTransition(const RectF &previous, const RectF &accep
         || previous.isEmpty() || accepted.isEmpty()) {
         finishLayoutTransition();
         return;
+    }
+    // A single presentation timestamp cannot describe pixels on two outputs.
+    if (workspace()->outputs().size() > 1) {
+        const auto *output = m_window->output();
+        if (!output || !output->geometryF().contains(*m_presentedLayoutFrame) || !output->geometryF().contains(accepted)) {
+            finishLayoutTransition();
+            return;
+        }
     }
     if (!m_layoutTransition && *m_presentedLayoutFrame == accepted) {
         return;
@@ -147,8 +185,11 @@ void WindowItem::startLayoutTransition(const RectF &previous, const RectF &accep
     }
     ++m_layoutTargetSerial;
     m_layoutTransition = LayoutTransition{*m_presentedLayoutFrame, accepted, duration, std::nullopt};
-    m_paintedLayoutFrame.reset();
-    scheduleFrame();
+    // A timed client commit can accept geometry during scene traversal, after this item
+    // was prepared. That very paint must still use the last displayed pose.
+    setTransform(layoutPaintTransform(*m_presentedLayoutFrame, accepted));
+    m_paintedLayoutFrame = m_presentedLayoutFrame;
+    m_windowContainer->scheduleFrame();
     updateLayoutInput();
 }
 
@@ -168,12 +209,19 @@ void WindowItem::finishLayoutTransition()
 void WindowItem::updateLayoutInput()
 {
     const QPointer<Window> window(m_window);
+    auto *seat = waylandServer()->seat();
+    if (auto *target = seat->dragSurface(); target && target->mainSurface() == window->surface()) {
+        // The grab began with the displayed mapping. Keep its target when releasing the transform.
+        QMatrix4x4 transformation = window->inputTransformation();
+        transformation.translate(-QVector3D(target->mapToMainSurface(QPointF())));
+        seat->setDragTarget(nullptr, target, seat->dragPosition(), transformation);
+    }
     Q_EMIT window->inputTransformationChanged();
     if (auto pointer = input() ? input()->pointer() : nullptr; window && pointer) {
         const bool keepFocus = pointer->focus() == window.data();
         pointer->update();
-        if (window && !window->isDeleted() && keepFocus && pointer->focus() == window.data() && waylandServer()) {
-            waylandServer()->seat()->refreshPointerPosition();
+        if (window && !window->isDeleted() && keepFocus && pointer->focus() == window.data()) {
+            seat->refreshPointerPosition();
         }
     }
 }
@@ -214,20 +262,13 @@ void WindowItem::handlePrepareFrame(SceneView *view, std::chrono::nanoseconds ti
                       interpolate(motion.from.y(), motion.to.y()),
                       interpolate(motion.from.width(), motion.to.width()),
                       interpolate(motion.from.height(), motion.to.height()));
-    setTransform(QTransform(shown.width() / motion.to.width(), 0, 0, shown.height() / motion.to.height(),
-                            shown.x() - motion.to.x(), shown.y() - motion.to.y()));
+    setTransform(layoutPaintTransform(shown, motion.to));
     m_paintedLayoutFrame = shown;
-    if (shown != motion.to) {
-        scheduleFrame();
-    }
 }
 
 void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, OutputFrame *frame, std::chrono::milliseconds)
 {
     if (!frame || !view || !output || output != m_window->output() || !canAnimateLayout()) {
-        return;
-    }
-    if (m_layoutTransition && !m_paintedLayoutFrame) {
         return;
     }
     const RectF shown = m_paintedLayoutFrame.value_or(m_window->frameGeometry());
@@ -236,7 +277,7 @@ void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, Outp
     }
     const auto epoch = m_layoutPresentationEpoch;
     const auto targetSerial = m_layoutTargetSerial;
-    frame->addFeedback(std::make_shared<LayoutPresentationFeedback>([guard = QPointer(this), shown, epoch, targetSerial](std::chrono::nanoseconds timestamp) {
+    const auto presented = [guard = QPointer(this), shown, epoch, targetSerial](std::chrono::nanoseconds timestamp) {
         if (!guard || guard->m_layoutPresentationEpoch != epoch || !guard->canAnimateLayout()
             || (guard->m_lastLayoutPresentation && timestamp < *guard->m_lastLayoutPresentation)) {
             return;
@@ -248,13 +289,25 @@ void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, Outp
             if (targetSerial == guard->m_layoutTargetSerial && shown == guard->m_layoutTransition->to) {
                 guard->m_layoutTransition.reset();
                 guard->m_paintedLayoutFrame.reset();
+            } else if (targetSerial == guard->m_layoutTargetSerial && !guard->m_layoutTransition->start) {
+                guard->m_layoutTransition->start = timestamp;
             }
             if (changed) {
                 guard->updateLayoutInput();
             }
+            // Requests during prepare are ignored by the render loop.
+            if (guard && guard->m_layoutTransition) {
+                guard->m_windowContainer->scheduleFrame();
+            }
         }
-    }),
-                       {});
+    };
+    const auto dropped = [guard = QPointer(this), epoch]() {
+        if (guard && guard->m_layoutPresentationEpoch == epoch && guard->m_layoutTransition) {
+            // Even if the transform reached its target, the output never showed this paint.
+            guard->scheduleRepaint(guard->boundingRect());
+        }
+    };
+    frame->addFeedback(std::make_shared<LayoutPresentationFeedback>(presented, dropped), {});
 }
 
 SurfaceItem *WindowItem::surfaceItem() const
@@ -381,7 +434,7 @@ bool WindowItem::computeVisibility() const
 void WindowItem::updateVisibility()
 {
     const bool visible = computeVisibility();
-    if (!visible && m_layoutTransition) {
+    if (!visible || m_window->isHidden() || m_window->isHiddenByShowDesktop() || m_window->isMinimized()) {
         finishLayoutTransition();
     }
     setVisible(visible);

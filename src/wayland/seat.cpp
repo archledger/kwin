@@ -510,7 +510,9 @@ void SeatInterface::setDragTarget(AbstractDropHandler *dropTarget,
                                   const QMatrix4x4 &inputTransformation)
 {
     if (surface == d->drag.surface) {
-        // no change
+        if (surface) {
+            d->drag.transformation = inputTransformation;
+        }
         return;
     }
     const quint32 serial = d->display->nextSerial();

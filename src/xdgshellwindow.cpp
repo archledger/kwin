@@ -369,7 +369,8 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
     };
     const auto refreshStackContentOrigin = [this]() {
         const auto origin = m_configureEvents.isEmpty() ? m_lastContentOrigin : m_configureEvents.constLast()->origin;
-        if (origin.kind == GeometryRequestOrigin::Kind::StackPlacement && origin != m_geometryRequestOrigin) {
+        if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.kind == GeometryRequestOrigin::Kind::LayoutStackRestore)
+            && origin != m_geometryRequestOrigin) {
             // Without a new configure the client would keep committing in the old stack
             // lineage, even on a later spontaneous resize. Let it adopt the new request.
             scheduleConfigure();
@@ -482,26 +483,26 @@ void XdgSurfaceWindow::notifyAcceptedLayoutTransition(const GeometryRequestOrigi
     switch (origin.kind) {
     case GeometryRequestOrigin::Kind::StackPlacement: {
         const auto controller = workspace()->transientTileController();
-        if (!controller || !controller->layoutTransitionTreeIsCurrent(origin.layoutTransitionTree)) {
+        if (!controller || !controller->layoutTransitionTreeIsCurrent(origin.layoutTreeGeneration())) {
             return;
         }
         break;
     }
     case GeometryRequestOrigin::Kind::LayoutStackRestore: {
         const auto writer = workspace()->placementWriter();
-        if (!writer || !writer->isProviderRegistered(origin.layoutRestoreProvider)) {
+        if (!writer || !writer->isProviderRegistered(origin.authority.provider)) {
             return;
         }
         break;
     }
     case GeometryRequestOrigin::Kind::Restoration:
-        if (!transientRestoreRequestIsCurrent(origin.ownershipGeneration, origin.restoreSequence)
+        if (!transientRestoreRequestIsCurrent(origin.authority.ownership.generation, origin.authority.ownership.restoreSequence)
             || !transientProviderIsCurrent(*m_transientOwnership)) {
             return;
         }
         break;
     case GeometryRequestOrigin::Kind::OwnedGeometry:
-        if (!transientOwnershipIsCurrent(origin.ownershipGeneration)) {
+        if (!transientOwnershipIsCurrent(origin.authority.ownership.generation)) {
             return;
         }
         break;

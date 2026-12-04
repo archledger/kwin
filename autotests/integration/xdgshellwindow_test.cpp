@@ -24,6 +24,7 @@
 #include "pointer_input.h"
 #include "rules.h"
 #include "scene/item.h"
+#include "scene/windowitem.h"
 #include "scene/workspacescene.h"
 #include "scripting/scripting.h"
 #include "scripting/transienttilingapi.h"
@@ -36,6 +37,7 @@
 #include "wayland-xdg-shell-server-protocol.h"
 #include "wayland/clientconnection.h"
 #include "wayland/display.h"
+#include "wayland/seat.h"
 #include "wayland/surface.h"
 #include "wayland_server.h"
 #include "waylandwindow.h"
@@ -50,6 +52,8 @@
 #include <KWayland/Client/appmenu.h>
 #include <KWayland/Client/compositor.h>
 #include <KWayland/Client/connection_thread.h>
+#include <KWayland/Client/datadevice.h>
+#include <KWayland/Client/datasource.h>
 #include <KWayland/Client/output.h>
 #include <KWayland/Client/pointer.h>
 #include <KWayland/Client/seat.h>
@@ -462,6 +466,13 @@ private Q_SLOTS:
     void testLayoutTransitionUsesPresentedInput_data();
     void testLayoutTransitionUsesPresentedInput();
     void testLayoutTransitionAdmitsVisibleMaster();
+    void testLayoutTransitionSchedulesIdleFrames();
+    void testLayoutTransitionPaintsTimedCommit();
+    void testLayoutTransitionAcrossOutputsUsesDirectInput();
+    void testLayoutTransitionYieldsToWindowState_data();
+    void testLayoutTransitionYieldsToWindowState();
+    void testLayoutTransitionYieldsToPointerDrag();
+    void testLayoutTransitionRestoredStackAllowsClientResize();
     void testTransientTilingFacadeOwnedWidthRefusals();
     void testTransientTilingFacadeOwnedWidthRetiredProvider();
     void testTransientTilingFacadeOwnedWidthSuperseded_data();
@@ -666,7 +677,7 @@ private:
     bool publishedRestoreShow(void *fixture, qreal scale, qreal titleBar);
     bool publishedRestoreAdmit(void *fixture, bool answerAdmission, quint64 providerRevision, const RectF &geometry = RectF(0, 0, 0.5, 0.5));
     void publishedRestoreStep(void *fixture, const QByteArray &label);
-    bool scriptWidthShow(void *fixture, const QString &key, bool animateAdmission = false);
+    bool scriptWidthShow(void *fixture, const QString &key, bool animateAdmission = false, bool secondOutput = false);
 };
 
 void TestXdgShellWindow::testXdgPopupReactive_data()
@@ -793,6 +804,7 @@ void TestXdgShellWindow::initTestCase()
     qRegisterMetaType<KWin::Window *>();
     qRegisterMetaType<KWayland::Client::Output *>();
 
+    qputenv("KWIN_WAYLAND_SUPPORT_COMMIT_TIMING_V1", "1");
     QVERIFY(waylandServer()->init(qAppName()));
 
     if (qEnvironmentVariableIsSet("KWIN_TEST_RESTORE_ACTIVITIES")) {
@@ -14215,14 +14227,19 @@ struct ScriptWidthFixture
 
 } // namespace
 
-bool TestXdgShellWindow::scriptWidthShow(void *opaque, const QString &key, bool animateAdmission)
+bool TestXdgShellWindow::scriptWidthShow(void *opaque, const QString &key, bool animateAdmission, bool secondOutput)
 {
     auto &f = *static_cast<ScriptWidthFixture *>(opaque);
     using Result = TransientTileController::Result;
     f.client.pending = [](Window *window) {
         return static_cast<XdgToplevelWindow *>(window)->hasPendingNativeGeometry();
     };
-    if (!f.facade.api || f.facade.hasTree() || !showOffGridClient(f.client, 50, 300, key)) {
+    QList<Test::OutputInfo> outputs{Test::OutputInfo{.geometry = Rect(0, 0, 1440, 900), .scale = 4.0 / 3.0}};
+    if (secondOutput) {
+        outputs.push_back(Test::OutputInfo{.geometry = Rect(1440, 0, 1280, 900)});
+    }
+    if (!f.facade.api || f.facade.hasTree()
+        || !showOffGridClientOn(f.client, outputs, 4.0 / 3.0, true, QMarginsF(0, 50, 0, 0), 300, key, QPointF(330, 156))) {
         return false;
     }
     Window *window = f.client.window;
@@ -14523,6 +14540,14 @@ void TestXdgShellWindow::testLayoutTransitionUsesPresentedInput()
     QVERIFY2(std::abs(afterOldFrame - 698.65) < 1, qPrintable(QString::number(afterOldFrame)));
     present(starts + 160ms);
     QVERIFY(window->hitTest(reachedByOldFrame));
+    {
+        scene->containerItem()->prepareFrame(view, output, starts + 415ms);
+        testLoop.prepareNewFrame();
+        OutputFrame discarded(&testLoop, 16'666'667ns);
+        scene->frame(view, &discarded);
+        testLoop.newFramePrepared();
+    }
+    QVERIFY(window->hitTest(reachedByOldFrame));
     present(starts + 420ms);
     QVERIFY(!window->hitTest(interiorAfterExpansion));
     QCOMPARE(window->mapToFrame(QPointF(500, 120)), QPointF(496, 116));
@@ -14571,6 +14596,276 @@ void TestXdgShellWindow::testLayoutTransitionAdmitsVisibleMaster()
     QCOMPARE(f.admissionTransitions.size(), 1);
     QCOMPARE(f.admissionTransitions.first().first, RectF(f.floating));
     QCOMPARE(f.admissionTransitions.first().second, RectF(4, 4, 714, 443.75));
+}
+
+void TestXdgShellWindow::testLayoutTransitionSchedulesIdleFrames()
+{
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.idle")));
+    auto *window = f.client.window;
+    auto *loop = window->output()->backendOutput()->renderLoop();
+    QSignalSpy presented(loop, &RenderLoop::framePresented);
+    kwinApp()->scene()->addRepaintFull();
+    QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
+    QVERIFY(workspace()->transientTileController()->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    presented.clear();
+    QCOMPARE(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token).result, int(Result::Accepted));
+    QVERIFY(f.client.follow());
+    QCOMPARE(window->frameGeometry().width(), 1431.75);
+
+    // The client is now idle. The transition itself must request the subsequent paints.
+    QTRY_VERIFY_WITH_TIMEOUT(presented.size() >= 6, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(window->windowItem()->transform().isIdentity(), 1000);
+}
+
+void TestXdgShellWindow::testLayoutTransitionRestoredStackAllowsClientResize()
+{
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.restore-lineage")));
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 222), Qt::blue);
+    QVERIFY(window);
+    QVERIFY(f.client.answerAll());
+    auto *controller = workspace()->transientTileController();
+    QVERIFY(controller->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    QCOMPARE(controller->placeStackWindow(f.generation, window, RectF(780, 180, 300, 222), QUuid(f.token)), Result::Accepted);
+    QCOMPARE(window->frameGeometry(), RectF(780, 180, 300, 222));
+    QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QVERIFY(controller->restoreLayoutStackWindow(f.generation, window, RectF(100, 200.25, 360, 240), QUuid(f.token)));
+    QVERIFY(configured.wait());
+    toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(360, 240), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(window->frameGeometry(), RectF(100, 200.25, 360, 240));
+
+    configured.clear();
+    window->move(QPointF(150, 200.25));
+    QCOMPARE(window->frameGeometry(), RectF(150, 200.25, 360, 240));
+    if (!configured.isEmpty() || configured.wait(300)) {
+        toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(360, 240), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+    Test::render(surface.get(), QSize(420, 240), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    // Ordinary spontaneous resizes keep the horizontal center of this floating window.
+    QCOMPARE(window->frameGeometry(), RectF(120, 200.25, 420, 240));
+    QCOMPARE(window->moveResizeGeometry(), window->frameGeometry());
+}
+
+void TestXdgShellWindow::testLayoutTransitionPaintsTimedCommit()
+{
+    using namespace std::chrono_literals;
+    using Result = TransientTileController::Result;
+    Test::destroyWaylandConnection();
+    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::XdgDecorationV1
+                                         | Test::AdditionalWaylandInterface::CommitTiming));
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.timed")));
+    auto *window = f.client.window;
+    auto *scene = kwinApp()->scene();
+    auto *view = scene->sceneViews().front();
+    auto *output = view->logicalOutput();
+    auto *loop = output->backendOutput()->renderLoop();
+    loop->inhibit();
+    const auto uninhibit = qScopeGuard([&]() {
+        loop->uninhibit();
+    });
+    const auto when = std::chrono::steady_clock::now().time_since_epoch() + 1h;
+    RenderLoop testLoop(nullptr);
+    testLoop.prepareNewFrame();
+    OutputFrame before(&testLoop, 16'666'667ns);
+    scene->frame(view, &before);
+    testLoop.newFramePrepared();
+    before.presented(when - 16ms, PresentationMode::VSync);
+
+    QVERIFY(workspace()->transientTileController()->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    QCOMPARE(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token).result, int(Result::Accepted));
+    QtWayland::wp_commit_timer_v1 timer(Test::connection()->commitTiming->get_timer(*f.client.surface));
+    const auto destroyTimer = qScopeGuard([&]() {
+        timer.destroy();
+    });
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(when);
+    timer.set_timestamp(seconds.count() >> 32, seconds.count() & 0xffffffff, (when - seconds).count());
+    QVERIFY(f.client.follow());
+    QCOMPARE(window->frameGeometry().width(), 714);
+
+    scene->containerItem()->prepareFrame(view, output, when);
+    QCOMPARE(window->frameGeometry().width(), 1431.75);
+    // The accepted geometry may now paint, but its first pose must still be the old width.
+    QVERIFY(std::abs(window->windowItem()->transform().m11() * 1431.75 - 714) < 0.001);
+}
+
+void TestXdgShellWindow::testLayoutTransitionAcrossOutputsUsesDirectInput()
+{
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.spanning"), false, true));
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 222), Qt::blue);
+    QVERIFY(window);
+    auto *controller = workspace()->transientTileController();
+    QVERIFY(controller->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    const RectF floating(1240, 180, 300, 222);
+    window->move(floating.topLeft());
+    QCOMPARE(window->frameGeometry(), floating);
+    QCOMPARE(window->output(), f.client.window->output());
+    const auto *other = workspace()->outputAt(QPointF(1480, 200));
+    QVERIFY(other && other != window->output());
+    QVERIFY(floating.intersects(other->geometryF()));
+    auto *loop = window->output()->backendOutput()->renderLoop();
+    QSignalSpy presented(loop, &RenderLoop::framePresented);
+    kwinApp()->scene()->addRepaintFull();
+    QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
+
+    QCOMPARE(controller->placeStackWindow(f.generation, window, RectF(780, 180, 300, 222), QUuid(f.token)), Result::Accepted);
+    QCOMPARE(window->frameGeometry(), RectF(780, 180, 300, 222));
+    QCOMPARE(window->mapToFrame(QPointF(800, 200)), QPointF(20, 20));
+    presented.clear();
+    kwinApp()->scene()->addRepaintFull();
+    QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
+    QVERIFY(controller->restoreLayoutStackWindow(f.generation, window, floating, QUuid(f.token)));
+    QCOMPARE(window->frameGeometry(), floating);
+    QCOMPARE(window->mapToFrame(QPointF(1480, 200)), QPointF(240, 20));
+}
+
+void TestXdgShellWindow::testLayoutTransitionYieldsToWindowState_data()
+{
+    QTest::addColumn<bool>("fullscreen");
+    QTest::newRow("maximize") << false;
+    QTest::newRow("fullscreen") << true;
+}
+
+void TestXdgShellWindow::testLayoutTransitionYieldsToWindowState()
+{
+    QFETCH(bool, fullscreen);
+    using Result = TransientTileController::Result;
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    const QString key = QStringLiteral("org.example.facade.layouttransition.") + QString::fromLatin1(QTest::currentDataTag());
+    QVERIFY(scriptWidthShow(&f, key));
+    auto *window = f.client.window;
+    auto *loop = window->output()->backendOutput()->renderLoop();
+    QSignalSpy presented(loop, &RenderLoop::framePresented);
+    kwinApp()->scene()->addRepaintFull();
+    QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
+    QVERIFY(workspace()->transientTileController()->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    QCOMPARE(scriptResizeMasterWidth(f.facade.api, f.generation, window, 1.0, f.token).result, int(Result::Accepted));
+    QVERIFY(f.client.follow());
+    QTRY_VERIFY_WITH_TIMEOUT(!window->windowItem()->transform().isIdentity(), 1000);
+
+    // The client has not committed its new state. The layout must yield at request time.
+    if (fullscreen) {
+        window->setFullScreen(true);
+        QVERIFY(window->isRequestedFullScreen());
+        QVERIFY(!window->isFullScreen());
+    } else {
+        window->maximize(MaximizeFull);
+        QCOMPARE(window->requestedMaximizeMode(), MaximizeFull);
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+    }
+    QVERIFY(window->windowItem()->transform().isIdentity());
+}
+
+void TestXdgShellWindow::testLayoutTransitionYieldsToPointerDrag()
+{
+    using namespace std::chrono_literals;
+    using Result = TransientTileController::Result;
+    Test::destroyWaylandConnection();
+    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::Seat
+                                         | Test::AdditionalWaylandInterface::XdgDecorationV1
+                                         | Test::AdditionalWaylandInterface::DataDeviceManager));
+    QVERIFY(Test::waitForWaylandPointer());
+    ScriptWidthFixture f;
+    const auto releaseTree = qScopeGuard([&]() {
+        if (f.facade.hasTree()) {
+            f.facade.releaseTile(f.facade.generation());
+        }
+    });
+    QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.drag")));
+    auto *window = f.client.window;
+    auto *scene = kwinApp()->scene();
+    auto *view = scene->sceneViews().front();
+    auto *loop = view->logicalOutput()->backendOutput()->renderLoop();
+    loop->inhibit();
+    const auto uninhibit = qScopeGuard([&]() {
+        loop->uninhibit();
+    });
+    RenderLoop testLoop(nullptr);
+    testLoop.prepareNewFrame();
+    OutputFrame before(&testLoop, 16'666'667ns);
+    scene->frame(view, &before);
+    testLoop.newFramePrepared();
+    before.presented(std::chrono::steady_clock::now().time_since_epoch() + 1h, PresentationMode::VSync);
+
+    QVERIFY(workspace()->transientTileController()->enableLayoutTransitions(f.generation, QUuid(f.token)));
+    const auto changeWidth = [&](qreal width) {
+        return scriptResizeMasterWidth(f.facade.api, f.generation, window, width, f.token).result;
+    };
+    QSignalSpy motions(window, &Window::layoutTransitionRequested);
+    QCOMPARE(changeWidth(1.0), int(Result::Accepted));
+    QVERIFY(f.client.follow());
+    QCOMPARE(window->frameGeometry().width(), 1431.75);
+    QCOMPARE(motions.size(), 1);
+    QVERIFY(!window->windowItem()->transform().isIdentity());
+
+    auto *seat = waylandServer()->seat();
+    auto *pointer = Test::waylandSeat()->createPointer(Test::waylandSeat());
+    auto *device = Test::waylandDataDeviceManager()->getDataDevice(Test::waylandSeat(), Test::waylandSeat());
+    auto *source = Test::waylandDataDeviceManager()->createDataSource(Test::waylandSeat());
+    source->offer(QStringLiteral("text/plain"));
+    QSignalSpy buttons(pointer, &KWayland::Client::Pointer::buttonStateChanged);
+    QSignalSpy started(seat, &SeatInterface::dragStarted);
+    QVERIFY(Test::waylandSync());
+    const QPointF press = window->mapFromLocal(QPointF(300, 120));
+    QVERIFY(window->hitTest(press));
+    Test::pointerMotion(press, 10);
+    QTRY_COMPARE(pointer->enteredSurface(), f.client.surface.get());
+    Test::pointerButtonPressed(BTN_LEFT, 11);
+    const auto releaseButton = qScopeGuard([&]() {
+        Test::pointerButtonReleased(BTN_LEFT, 12);
+        if (seat->isDrag()) {
+            seat->cancelDrag();
+        }
+    });
+    QTRY_COMPARE(buttons.size(), 1);
+    device->startDrag(buttons.first().at(0).toUInt(), source, f.client.surface.get());
+    QTRY_COMPARE(started.size(), 1);
+    QVERIFY(window->windowItem()->transform().isIdentity());
+    QCOMPARE(seat->dragSurfaceTransformation().map(press), window->mapToLocal(press));
+
+    QCOMPARE(changeWidth(0.5), int(Result::Accepted));
+    QVERIFY(f.client.follow());
+    QCOMPARE(window->frameGeometry().width(), 714);
+    QVERIFY(window->windowItem()->transform().isIdentity());
 }
 
 void TestXdgShellWindow::testTransientTilingFacadeOwnedWidth()
@@ -15143,7 +15438,7 @@ void TestXdgShellWindow::testRestoreCompletionPublishedContentLineage()
     using Kind = Window::GeometryRequestOrigin::Kind;
     const Kind expectedKind[] = {Kind::OwnedGeometry, Kind::Ordinary, Kind::Restoration, Kind::OwnedGeometry};
     QCOMPARE(lastContent.kind, expectedKind[content]);
-    QCOMPARE(lastContent.ownershipGeneration == f.generation, content == 0 || content == 3);
+    QCOMPARE(lastContent.authority.ownership.generation == f.generation, content == 0 || content == 3);
     client.configure->clear();
     client.toplevelConfigure->clear();
     QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
@@ -19506,7 +19801,7 @@ void TestXdgShellWindow::testTransientConfigurePlacement()
     QVERIFY(!configure.isEmpty() || configure.wait());
     QCOMPARE(window->m_geometryRequestOrigin.kind, Window::GeometryRequestOrigin::Kind::OwnedGeometry);
     QCOMPARE(window->m_geometryRequestOrigin.geometryGeneration, window->geometryRequestGeneration());
-    QCOMPARE(window->m_geometryRequestOrigin.ownershipGeneration, owner);
+    QCOMPARE(window->m_geometryRequestOrigin.authority.ownership.generation, owner);
     quint32 serial = configure.last().at(0).value<quint32>();
     auto xdg = static_cast<XdgToplevelWindow *>(window);
     wl_resource *wireSurface = nullptr;
@@ -19544,7 +19839,7 @@ void TestXdgShellWindow::testTransientConfigurePlacement()
             QCOMPARE(request.result.outcome, Outcome::AppliedCurrent);
             QCOMPARE(window->m_geometryRequestOrigin.kind, Window::GeometryRequestOrigin::Kind::Restoration);
             QCOMPARE(window->m_geometryRequestOrigin.geometryGeneration, request.requestGeneration);
-            QCOMPARE(window->m_geometryRequestOrigin.ownershipGeneration, owner);
+            QCOMPARE(window->m_geometryRequestOrigin.authority.ownership.generation, owner);
             if (scenario == 4) {
                 QVERIFY(window->cancelTransientRequest());
             }
@@ -19644,9 +19939,9 @@ void TestXdgShellWindow::testTransientConfigurePlacement()
         } else if (scenario == 17) {
             event->origin = {};
         } else if (scenario == 18) {
-            ++event->origin.ownershipGeneration;
+            ++event->origin.authority.ownership.generation;
         } else if (scenario == 19) {
-            ++event->origin.restoreSequence;
+            ++event->origin.authority.ownership.restoreSequence;
         } else if (scenario == 20) {
             ++event->origin.geometryGeneration;
         } else if (scenario == 21) {
@@ -20831,8 +21126,8 @@ void TestXdgShellWindow::testTransientRestoreRequest()
         QCOMPARE(attempt.requestGeneration, window->geometryRequestGeneration());
         QCOMPARE(window->m_geometryRequestOrigin.kind, Window::GeometryRequestOrigin::Kind::Restoration);
         QCOMPARE(window->m_geometryRequestOrigin.geometryGeneration, attempt.requestGeneration);
-        QCOMPARE(window->m_geometryRequestOrigin.ownershipGeneration, owner);
-        QCOMPARE(window->m_geometryRequestOrigin.restoreSequence, sequence);
+        QCOMPARE(window->m_geometryRequestOrigin.authority.ownership.generation, owner);
+        QCOMPARE(window->m_geometryRequestOrigin.authority.ownership.restoreSequence, sequence);
         if (scenario == 7) {
             nested = window->requestTransientRestore(makeClaim());
             QCOMPARE(nested->result.outcome, Outcome::Refused);
