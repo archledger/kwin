@@ -275,31 +275,36 @@ bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput
                                                    const QString &providerToken)
 {
     const QUuid provider(providerToken);
-    const auto current = [this, provider, window = QPointer(window), output = QPointer(output), desktop = QPointer(desktop)]() {
-        const auto writer = m_workspace ? m_workspace->placementWriter() : nullptr;
-        return writer && writer->isProviderRegistered(provider) && window && output && desktop
-            && m_workspace->outputs().contains(output) && VirtualDesktopManager::self()->desktops().contains(desktop)
-            && !window->isDeleted() && window->isOnCurrentActivity() && window->isOnDesktop(desktop)
-            && window->moveResizeOutput() == output;
+    const QPointer<Workspace> workspace(m_workspace);
+    const QPointer<Window> targetWindow(window);
+    const QPointer<LogicalOutput> targetOutput(output);
+    const QPointer<VirtualDesktop> targetDesktop(desktop);
+    const auto current = [workspace, provider, targetWindow, targetOutput, targetDesktop]() {
+        const auto writer = workspace ? workspace->placementWriter() : nullptr;
+        const auto vds = VirtualDesktopManager::self();
+        return writer && writer->isProviderRegistered(provider) && targetWindow && targetOutput && targetDesktop && vds
+            && workspace->outputs().contains(targetOutput) && vds->desktops().contains(targetDesktop)
+            && !targetWindow->isDeleted() && targetWindow->isOnCurrentActivity()
+            && targetWindow->isOnDesktop(targetDesktop) && targetWindow->moveResizeOutput() == targetOutput;
     };
     if (provider.isNull() || provider.toString() != providerToken || !current()) {
         return false;
     }
 
 #if KWIN_BUILD_NOTIFICATIONS
-    auto notification = new KNotification(QStringLiteral("notification"));
+    auto notification = new KNotification(QStringLiteral("notification"), KNotification::CloseOnTimeout, workspace.data());
     notification->setComponentName(QStringLiteral("plasma_workspace"));
     notification->setIconName(QStringLiteral("preferences-system-windows"));
     notification->setTitle(i18n("Workspace Layout"));
-    notification->setText(i18n("The new window opened on %1.", desktop->name().toHtmlEscaped()));
+    notification->setText(i18n("The new window opened on %1.", targetDesktop->name().toHtmlEscaped()));
     auto action = notification->addAction(i18n("Switch to Desktop"));
-    connect(action, &KNotificationAction::activated, this, [this, current, window, output, desktop]() {
+    connect(action, &KNotificationAction::activated, workspace.data(), [workspace, current, targetWindow, targetOutput, targetDesktop]() {
         if (!current()) {
             return;
         }
-        VirtualDesktopManager::self()->setCurrent(desktop, output);
+        VirtualDesktopManager::self()->setCurrent(targetDesktop, targetOutput);
         if (current()) {
-            m_workspace->activateWindow(window, true);
+            workspace->activateWindow(targetWindow, true);
         }
     });
     notification->sendEvent();
