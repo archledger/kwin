@@ -14939,6 +14939,15 @@ void TestXdgShellWindow::testWorkspaceLayoutCurrentCommitMismatch()
     QCOMPARE(supersededBatch.value(QStringLiteral("revision")).toULongLong(), qulonglong(0));
     QCOMPARE(b->frameGeometry().topLeft(), QPointF(15, 25));
     QCOMPARE(settledSpy.size(), settledBeforeSuperseded);
+
+    // Unknown and evicted batch revisions must return unknown (-1), never pending (0).
+    QCOMPARE(status(0), -1);
+    const auto firstRevision = first.value(QStringLiteral("revision")).toULongLong();
+    for (int i = 0; i < 65; ++i) {
+        const auto batch = apply({}, false);
+        QCOMPARE(batch.value(QStringLiteral("result")), int(Result::Accepted));
+    }
+    QCOMPARE(status(firstRevision), -1);
 }
 
 void TestXdgShellWindow::testWorkspaceLayoutSameSizeOriginChange()

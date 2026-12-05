@@ -110,8 +110,8 @@ public:
     // requests were dispatched, not that all clients have committed the requested size.
     Q_INVOKABLE int applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
                                          bool restore, const QString &providerToken);
-    // The same checked batch with its settlement handle. Status: 0=pending, 1=settled,
-    // 2=mismatched, 3=superseded. Later revisions do not revoke independent desktops' batches.
+    // The same checked batch with its settlement handle. Status: -1=unknown/evicted, 0=pending,
+    // 1=settled, 2=mismatched, 3=superseded. Later revisions do not revoke independent desktops' batches.
     Q_INVOKABLE QVariantMap applyWorkspaceLayoutDetailed(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
                                                          bool restore, const QString &providerToken);
     Q_INVOKABLE int workspaceLayoutStatus(qulonglong revision) const;

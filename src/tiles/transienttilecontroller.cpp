@@ -945,7 +945,7 @@ std::optional<RectF> TransientTileController::pendingWorkspaceLayoutTarget(const
 int TransientTileController::workspaceLayoutStatus(qulonglong revision) const
 {
     const auto batch = m_workspaceLayoutBatches.constFind(revision);
-    return batch == m_workspaceLayoutBatches.constEnd() ? 0 : batch->status;
+    return batch == m_workspaceLayoutBatches.constEnd() ? -1 : batch->status;
 }
 
 TransientTileController::Result TransientTileController::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop,
@@ -1058,11 +1058,16 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         }
         m_workspaceLayoutBatches.erase(oldest);
     }
-    const auto prune = qScopeGuard([&]() {
-        pruneWorkspaceLayoutPending(m_workspaceLayoutRevision);
+    auto prune = qScopeGuard([&]() {
+        if (controller) {
+            pruneWorkspaceLayoutPending(m_workspaceLayoutRevision);
+        }
     });
     qsizetype dispatched = 0;
     auto rollback = qScopeGuard([&]() {
+        if (!controller) {
+            return;
+        }
         cancelWorkspaceLayoutBatch(m_workspaceLayoutRevision);
         // A geometry signal can change another member mid-dispatch. Undo only the
         // requests this batch still owns, leaving the newer request alone.
@@ -1103,6 +1108,7 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
             settleWorkspaceLayoutWindow(entry.window->internalId());
         }
     }
+    prune.dismiss();
     pruneWorkspaceLayoutPending(m_workspaceLayoutRevision);
     return Result::Accepted;
 }
