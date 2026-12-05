@@ -67,6 +67,11 @@ VirtualDesktop *Tile::desktop() const
     return m_desktop;
 }
 
+TileManager *Tile::manager() const
+{
+    return m_tiling;
+}
+
 bool Tile::isActive() const
 {
     return m_desktop == VirtualDesktopManager::self()->currentDesktop(m_tiling->output());
@@ -79,7 +84,7 @@ bool Tile::isTransient() const
 
 bool Tile::supportsResizeGravity(Gravity gravity)
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || m_parentTile->isTransient()) {
         return false;
     }
 
@@ -292,7 +297,7 @@ bool Tile::canBeRemovedOnEmpty() const
 bool Tile::canBeRemoved() const
 {
     // The root tile can *never* be removed
-    return !isTransient() && m_parentTile;
+    return !isTransient() && m_parentTile && !m_parentTile->isTransient();
 }
 
 qreal Tile::padding() const
@@ -415,7 +420,7 @@ void Tile::resizeBy(qreal delta, Qt::Edge edge)
 
 void Tile::resizeBy(const QPointF &deltaInPixels, Qt::Edges edges)
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || m_parentTile->isTransient()) {
         return;
     }
 
@@ -565,7 +570,7 @@ void Tile::resizeBy(const QPointF &deltaInPixels, Qt::Edges edges)
 
 void Tile::resizeByFraction(const QPointF &delta, Qt::Edges edges)
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || m_parentTile->isTransient()) {
         return;
     }
 
@@ -1308,7 +1313,7 @@ void Tile::removeChild(Tile *child)
 
 void Tile::remove()
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || m_parentTile->isTransient()) {
         return;
     }
 
@@ -1368,7 +1373,7 @@ void Tile::remove()
 
 QList<Tile *> Tile::split(LayoutDirection newDirection, SplitOption option)
 {
-    if (isTransient()) {
+    if (isTransient() || (m_parentTile && m_parentTile->isTransient())) {
         return {};
     }
     Q_ASSERT(m_children.isEmpty());

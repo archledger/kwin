@@ -130,6 +130,7 @@ public:
     explicit Tile(TileManager *tiling, Tile *parentItem = nullptr);
 
     VirtualDesktop *desktop() const;
+    TileManager *manager() const;
     bool isActive() const;
     bool isTransient() const;
 
