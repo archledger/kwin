@@ -33,6 +33,10 @@
 #include "../../../tests/fakeoutput.h"
 
 // Wayland
+#include <cerrno>
+#include <cstdint>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <wayland-client-protocol.h>
 
 class TestWaylandSurface : public QObject
@@ -60,6 +64,8 @@ private Q_SLOTS:
     void testOutput();
     void testDisconnect();
     void testInhibit();
+    void testShmInvalidStride_data();
+    void testShmInvalidStride();
 
 private:
     KWin::Display *m_display;
@@ -979,6 +985,47 @@ void TestWaylandSurface::testInhibit()
     QVERIFY(inhibitsChangedSpy.wait());
     QCOMPARE(serverSurface->inhibitsIdle(), false);
     QCOMPARE(inhibitsChangedSpy.count(), 4);
+}
+
+void TestWaylandSurface::testShmInvalidStride_data()
+{
+    QTest::addColumn<int32_t>("width");
+    QTest::addColumn<int32_t>("height");
+    QTest::addColumn<int32_t>("stride");
+
+    QTest::newRow("undersized") << 100 << 1 << 100;
+    QTest::newRow("overflow-zero") << 1073741824 << 1 << 0;
+    QTest::newRow("overflow-negative") << 536870912 << 1 << 4;
+}
+
+void TestWaylandSurface::testShmInvalidStride()
+{
+    QFETCH(int32_t, width);
+    QFETCH(int32_t, height);
+    QFETCH(int32_t, stride);
+
+    const int fd = memfd_create("kwin-test-shm-stride", MFD_CLOEXEC);
+    QVERIFY(fd >= 0);
+    QCOMPARE(ftruncate(fd, 4096), 0);
+
+    wl_shm_pool *pool = wl_shm_create_pool(m_shm->shm(), fd, 4096);
+    close(fd);
+    QVERIFY(pool);
+
+    QSignalSpy errorSpy(m_connection, &KWayland::Client::ConnectionThread::errorOccurred);
+    wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    QVERIFY(buffer);
+    m_connection->flush();
+
+    if (!errorSpy.wait(3000)) {
+        if (m_connection->display()) {
+            wl_buffer_destroy(buffer);
+        }
+        QFAIL("expected Wayland protocol error on invalid wl_shm_pool stride");
+    }
+    QVERIFY(m_connection->hasError());
+    QCOMPARE(m_connection->errorCode(), EPROTO);
 }
 
 QTEST_GUILESS_MAIN(TestWaylandSurface)

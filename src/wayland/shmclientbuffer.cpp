@@ -124,7 +124,9 @@ void ShmPool::shm_pool_create_buffer(Resource *resource, uint32_t id, int32_t of
     }
 
     const uint32_t bytesPerPixel = info->bitsPerPixel / 8;
-    if (offset < 0 || width <= 0 || height <= 0 || stride < int32_t(width * bytesPerPixel)
+    // Use 64-bit arithmetic before narrowing: width * bytesPerPixel overflows uint32_t/int32_t
+    // (wrapping to 0 triggers SIGFPE in INT32_MAX / stride; wrapping negative accepts invalid buffers).
+    if (offset < 0 || width <= 0 || height <= 0 || stride < int64_t(width) * bytesPerPixel
         || INT32_MAX / stride < height || offset > mapping->size() - stride * height) {
         wl_resource_post_error(resource->handle,
                                WL_SHM_ERROR_INVALID_STRIDE,
