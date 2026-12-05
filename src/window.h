@@ -1885,6 +1885,7 @@ private:
             OwnedGeometry,
             Restoration,
             LayoutStackRestore,
+            WorkspaceLayout,
         };
         struct Ownership
         {
@@ -1899,8 +1900,8 @@ private:
         Kind kind = Kind::Unclassified;
         bool layoutTransition = false;
         quint64 geometryGeneration = 0;
-        // An explicit stack restore outlives the tree. Keep its provider in the same
-        // storage used for other placements' generations to preserve Window's layout.
+        // Some provider requests do not have an active master tree. Preserve Window's
+        // layout by sharing the storage with requests that carry an ownership generation.
         Authority authority = {};
 
         quint64 layoutTreeGeneration() const
@@ -1908,13 +1909,18 @@ private:
             return kind == Kind::StackPlacement ? authority.ownership.generation : 0;
         }
 
+        bool hasLayoutProvider() const
+        {
+            return kind == Kind::LayoutStackRestore || kind == Kind::WorkspaceLayout;
+        }
+
         bool operator==(const GeometryRequestOrigin &other) const
         {
             if (kind != other.kind || geometryGeneration != other.geometryGeneration || layoutTransition != other.layoutTransition) {
                 return false;
             }
-            return kind == Kind::LayoutStackRestore ? authority.provider == other.authority.provider
-                                                    : authority.ownership == other.authority.ownership;
+            return hasLayoutProvider() ? authority.provider == other.authority.provider
+                                       : authority.ownership == other.authority.ownership;
         }
     };
     enum class ConfigurePlacementPolicy {
@@ -2326,6 +2332,9 @@ private:
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
+    virtual bool workspaceLayoutPendingGeneration(quint64 generation) const;
+    void observeWorkspaceLayoutCommit(const QRectF &frame, bool acknowledged, bool hasBuffer,
+                                      const GeometryRequestOrigin &origin);
     // Changes each time the client's commit applies an acknowledged configure; 0 without one, and
     // none while an applied configure's content has not finished.
     virtual std::optional<quint64> settledConfigureStamp() const;
