@@ -89,6 +89,7 @@ protected:
 
     XdgSurfaceConfigure *lastAcknowledgedConfigure() const;
     KWIN_EXPORT bool hasPendingNativeGeometry() const;
+    bool workspaceLayoutPendingGeneration(quint64 generation) const override;
     void scheduleConfigure();
     void sendConfigure();
     quint64 configureCommitGeneration() const;
@@ -196,6 +197,8 @@ public:
     ~XdgToplevelWindow() override;
 
     XdgToplevelInterface *shellSurface() const;
+    bool matchesWorkspaceLayoutFrame(const RectF &frame, const RectF &target) const;
+    bool isWorkspaceLayoutRestoreTargetFeasible(const RectF &target) const;
 
     MaximizeMode maximizeMode() const override;
     MaximizeMode requestedMaximizeMode() const override;
@@ -343,6 +346,7 @@ private:
     bool isResizableWithoutFullScreen() const;
     AssignmentStepResult normalizeTransientRestore(AssignmentStepResult continuation, quint64 generation, quint64 sequence) override;
     bool isTransientRestoreFrameFeasible(const RectF &target) const;
+    bool isTransientClientRestoreFrameFeasible(const RectF &target) const;
     // One axis of a transient tile's fit (transientTileFrame): the frame length inside the tile
     // length under the axis's borders, or none within the bounded search.
     KWIN_EXPORT static std::optional<qreal> fitLegacyTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale);
