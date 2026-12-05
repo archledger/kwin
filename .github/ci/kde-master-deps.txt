@@ -1,10 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
 # SPDX-License-Identifier: GPL-2.0-or-later
 # KDE master's Plasma dependencies that KWin master needs beyond Fedora's release (DISTRO=kde-master).
-# One per line: the repository under https://invent.kde.org/plasma/ and the full commit, pinned to
+# One per line: the repository under KDE Invent (plasma/, or libraries/ for
+# plasma-wayland-protocols) and the full commit, pinned to
 # the day of the KWin master commit a port branch is built on. Containerfile.kde-master builds each
 # as Fedora's own package does (rpm's %cmake_kf6) and installs it over Fedora's.
 #
 # kglobalacceld: KWin master 01a35d1f15 (2026-11-13, "Provide activation tokens to global
 # shortcuts") calls KGlobalAccelD::setActivationTokenCreator, which this commit adds.
 kglobalacceld 2795d026a61b3c539c1b90c9035846b84ef31619
+# KDecoration at KWin master 3040ab8b49 supplies Decoration::shadowOpacity and its changed signal.
+kdecoration 694d746eff7a70cac0a55c83360364135ef14c64
+# Plasma window management supplies the newer resource_class and movable_across_screens protocol values.
+plasma-wayland-protocols cd65734cccdf2c60b2e446b0e6416400e697755d
