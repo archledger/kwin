@@ -1859,6 +1859,7 @@ Q_SIGNALS:
     void borderRadiusChanged();
     void excludeFromCaptureChanged();
     void decorationPolicyChanged();
+    void layoutTransitionRequested(const KWin::RectF &previous, const KWin::RectF &accepted);
 
 private:
     friend class TileAssignmentFence;
@@ -1883,12 +1884,38 @@ private:
             StackPlacement,
             OwnedGeometry,
             Restoration,
+            LayoutStackRestore,
+        };
+        struct Ownership
+        {
+            quint64 generation = 0;
+            quint64 restoreSequence = 0;
+            bool operator==(const Ownership &) const = default;
+        };
+        union Authority {
+            Ownership ownership = {};
+            QUuid provider;
         };
         Kind kind = Kind::Unclassified;
+        bool layoutTransition = false;
         quint64 geometryGeneration = 0;
-        quint64 ownershipGeneration = 0;
-        quint64 restoreSequence = 0;
-        bool operator==(const GeometryRequestOrigin &) const = default;
+        // An explicit stack restore outlives the tree. Keep its provider in the same
+        // storage used for other placements' generations to preserve Window's layout.
+        Authority authority = {};
+
+        quint64 layoutTreeGeneration() const
+        {
+            return kind == Kind::StackPlacement ? authority.ownership.generation : 0;
+        }
+
+        bool operator==(const GeometryRequestOrigin &other) const
+        {
+            if (kind != other.kind || geometryGeneration != other.geometryGeneration || layoutTransition != other.layoutTransition) {
+                return false;
+            }
+            return kind == Kind::LayoutStackRestore ? authority.provider == other.authority.provider
+                                                    : authority.ownership == other.authority.ownership;
+        }
     };
     enum class ConfigurePlacementPolicy {
         ContentOnly,
@@ -1990,6 +2017,7 @@ private:
     // with this window as member in a current context, and the association unchanged. Admission
     // feasibility is deliberately not reused: an owner may legitimately be maximized.
     bool transientOwnershipIsCurrent(quint64 generation) const;
+    bool transientAdoptionRequestIsCurrent(quint64 ownerGeneration, quint64 geometryGeneration) const;
     // A heap checkpoint for a result carrier; the fence constructor itself stays Window-private.
     std::unique_ptr<TileAssignmentFence> makeTileAssignmentCheckpoint();
     // Normalizes a maximized window to the Restore mode for an ordinary guarded ingress, with its
@@ -2293,7 +2321,8 @@ private:
     virtual AssignmentStepResult normalizeTransientRestore(AssignmentStepResult continuation, quint64 generation, quint64 sequence);
     // Consumes the original claim continuation, not a newly sampled fence. A matching request
     // is attempted at most once; a duplicate cannot cancel the original. No completion is implied.
-    [[nodiscard]] AssignmentGeometryRequest requestTransientRestore(TransientRestoreClaim claim);
+    [[nodiscard]] AssignmentGeometryRequest requestTransientRestore(TransientRestoreClaim claim, bool layoutTransition = false);
+    TransientRestoreConsumption consumeExplicitUntileOrRestore(bool layoutTransition);
     // NT04: complete the restoration on its own acknowledged and committed configure. True only
     // when the boundary qualified and the record with its reservation was cleared.
     bool completeTransientRestoration(const GeometryRequestOrigin &origin);
@@ -2520,14 +2549,15 @@ protected:
     virtual void publishRequestedTileForAssignment(AssignmentStepResult *carrier);
 
 private:
+    void performMoveResize(const RectF &rect, MoveResizeMode mode, GeometryRequestOrigin origin);
     // Declared after MoveResizeMode; they belong with the private guarded entries above. The owned
     // form takes the exact active native request and derives its target and mode from it.
     [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForAssignment(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before);
     [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForAssignment(TransientTileRequest &request, const TileAssignmentFence &before);
     // An owner acting on its own placement passes its ownership generation; the rectangle is the
     // caller's complete frame target and is dispatched as given.
-    [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint = {});
-    AssignmentGeometryRequest requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned);
+    [[nodiscard]] AssignmentGeometryRequest requestMoveResizeForOwnership(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, quint64 generation, std::function<bool()> constraint = {}, bool layoutTransition = false);
+    AssignmentGeometryRequest requestMoveResizeGuarded(RectF desired, MoveResizeMode mode, const TileAssignmentFence &before, OwnedProvenance owned, bool layoutTransition = false);
 
 protected:
     /*!

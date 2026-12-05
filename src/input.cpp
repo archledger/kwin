@@ -1612,7 +1612,7 @@ public:
         if (!decoration) {
             return false;
         }
-        const QPointF p = event->position - decoration->window()->pos();
+        const QPointF p = decoration->window()->mapToFrame(event->position);
         QHoverEvent e(QEvent::HoverMove, p, p);
         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
         decoration->window()->processDecorationMove(p, event->position);
@@ -1627,7 +1627,7 @@ public:
 
         Window *window = decoration->window();
         const QPointF globalPos = event->position;
-        const QPointF p = event->position - window->pos();
+        const QPointF p = window->mapToFrame(event->position);
 
         if (event->state == PointerButtonState::Pressed) {
             if (const auto command = globalWindowAction(event->button, event->modifiersRelevantForShortcuts)) {
@@ -1664,7 +1664,7 @@ public:
                 return true;
             }
         }
-        const QPointF localPos = event->position - decoration->window()->pos();
+        const QPointF localPos = decoration->window()->mapToFrame(event->position);
         QWheelEvent e(localPos, event->position, QPoint(),
                       (event->orientation == Qt::Horizontal) ? QPoint(event->delta, 0) : QPoint(0, event->delta),
                       event->buttons,
@@ -1701,7 +1701,7 @@ public:
 
         input()->touch()->setDecorationPressId(event->id);
         m_lastGlobalTouchPos = event->pos;
-        m_lastLocalTouchPos = event->pos - decoration->window()->pos();
+        m_lastLocalTouchPos = decoration->window()->mapToFrame(event->pos);
 
         QHoverEvent hoverEvent(QEvent::HoverMove, m_lastLocalTouchPos, m_lastLocalTouchPos);
         QCoreApplication::sendEvent(decoration->decoration(), &hoverEvent);
@@ -1728,7 +1728,7 @@ public:
             return true;
         }
         m_lastGlobalTouchPos = event->pos;
-        m_lastLocalTouchPos = event->pos - decoration->window()->pos();
+        m_lastLocalTouchPos = decoration->window()->mapToFrame(event->pos);
 
         QHoverEvent e(QEvent::HoverMove, m_lastLocalTouchPos, m_lastLocalTouchPos);
         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
@@ -1757,7 +1757,8 @@ public:
         }
 
         // send mouse up
-        QMouseEvent e(QEvent::MouseButtonRelease, m_lastLocalTouchPos, m_lastGlobalTouchPos, Qt::LeftButton, Qt::MouseButtons(), input()->keyboardModifiers());
+        const QPointF localPos = decoration->window()->mapToFrame(m_lastGlobalTouchPos);
+        QMouseEvent e(QEvent::MouseButtonRelease, localPos, m_lastGlobalTouchPos, Qt::LeftButton, Qt::MouseButtons(), input()->keyboardModifiers());
         e.setAccepted(false);
         QCoreApplication::sendEvent(decoration->decoration(), &e);
         decoration->window()->processDecorationButtonRelease(Qt::LeftButton);
@@ -1778,7 +1779,7 @@ public:
             return false;
         }
         if (event->type == TabletToolProximityEvent::EnterProximity) {
-            const QPointF p = event->position - decoration->window()->pos();
+            const QPointF p = decoration->window()->mapToFrame(event->position);
             QHoverEvent e(QEvent::HoverMove, p, p);
             QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
             decoration->window()->processDecorationMove(p, event->position);
@@ -1796,7 +1797,7 @@ public:
         if (!decoration) {
             return false;
         }
-        const QPointF p = event->position - decoration->window()->pos();
+        const QPointF p = decoration->window()->mapToFrame(event->position);
 
         QHoverEvent e(QEvent::HoverMove, p, p);
         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
@@ -1812,7 +1813,7 @@ public:
             return false;
         }
         const QPointF globalPos = event->position;
-        const QPointF p = event->position - decoration->window()->pos();
+        const QPointF p = decoration->window()->mapToFrame(event->position);
 
         const bool isPressed = event->type == TabletToolTipEvent::Press;
         QMouseEvent e(isPressed ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
@@ -2157,13 +2158,13 @@ public:
             return false;
         }
         seat->setTimestamp(event->time);
-        auto tp = seat->notifyTouchDown(w->surface(), w->bufferGeometry().topLeft(), event->id, event->pos);
+        auto tp = seat->notifyTouchDown(w->surface(), w->inputTransformation(), event->id, event->pos);
         if (!tp) {
             qCCritical(KWIN_CORE) << "Could not touch down" << event->pos;
             return false;
         }
-        QObject::connect(w, &Window::bufferGeometryChanged, tp, [w, tp]() {
-            tp->setSurfacePosition(w->bufferGeometry().topLeft());
+        QObject::connect(w, &Window::inputTransformationChanged, tp, [w, tp]() {
+            tp->transformation = w->inputTransformation();
         });
         return true;
     }
@@ -2582,8 +2583,9 @@ public:
     {
         connect(waylandServer()->seat(), &SeatInterface::dragRequested, this, [](AbstractDataSource *source, SurfaceInterface *origin, quint32 serial, DragAndDropIcon *dragIcon) {
             if (auto window = waylandServer()->findWindow(origin->mainSurface())) {
-                QMatrix4x4 transformation = window->inputTransformation();
+                QMatrix4x4 transformation;
                 transformation.translate(-QVector3D(origin->mapToMainSurface(QPointF(0, 0))));
+                transformation *= window->inputTransformation();
 
                 if (waylandServer()->seat()->hasImplicitPointerGrab(serial)) {
                     if (waylandServer()->seat()->startPointerDrag(source, origin, waylandServer()->seat()->pointerPos(), transformation, serial, dragIcon)) {
@@ -2905,8 +2907,9 @@ private:
         if (dragTarget && dragTarget->surface()) {
             const auto [effectiveSurface, offset] = dragTarget->surface()->mapToInputSurface(dragTarget->mapToLocal(position));
             if (seat->dragSurface() != effectiveSurface) {
-                QMatrix4x4 inputTransformation = dragTarget->inputTransformation();
+                QMatrix4x4 inputTransformation;
                 inputTransformation.translate(-QVector3D(effectiveSurface->mapToMainSurface(QPointF(0, 0))));
+                inputTransformation *= dragTarget->inputTransformation();
                 seat->setDragTarget(dropHandler(dragTarget), effectiveSurface, position, inputTransformation);
             } else {
                 seat->notifyDragMotion(position);
@@ -3685,7 +3688,8 @@ void InputDeviceHandler::updateDecoration()
     Decoration::DecoratedWindowImpl *decoration = nullptr;
     auto hover = m_hover.window.data();
     if (hover && hover->decoratedWindow()) {
-        if (!hover->clientGeometry().contains(position())) {
+        const QPointF committed = hover->mapToFrame(position()) + hover->frameGeometry().topLeft();
+        if (!hover->clientGeometry().contains(committed)) {
             // input device above decoration
             decoration = hover->decoratedWindow();
         }
