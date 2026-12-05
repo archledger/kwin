@@ -106,6 +106,19 @@ public:
     Q_INVOKABLE int placeStackWindow(int generation, Window *window, const QRectF &cell,
                                      const QString &providerToken);
 
+    // Each entry contains a window's internal id and target frame. Accepted means the
+    // requests were dispatched, not that all clients have committed the requested size.
+    Q_INVOKABLE int applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
+                                         bool restore, const QString &providerToken);
+    // The same checked batch with its settlement handle. Status: 0=pending, 1=settled,
+    // 2=mismatched, 3=superseded. Later revisions do not revoke independent desktops' batches.
+    Q_INVOKABLE QVariantMap applyWorkspaceLayoutDetailed(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
+                                                         bool restore, const QString &providerToken);
+    Q_INVOKABLE int workspaceLayoutStatus(qulonglong revision) const;
+    Q_INVOKABLE QSizeF workspaceLayoutMinimum(Window *window) const;
+    Q_INVOKABLE bool announceWorkspaceOverflow(Window *window, LogicalOutput *output, VirtualDesktop *desktop,
+                                               const QString &providerToken);
+
     /**
      * Changes the admitted master's tile width in place: relativeWidth is the tile's new width
      * in the output's normalized coordinates. Only the provider that admitted the window may
@@ -183,6 +196,8 @@ Q_SIGNALS:
      * here, so that cause reaches the tiler the same way.
      */
     void treeChanged();
+    void workspaceLayoutMismatch(qulonglong revision, const QRectF &frame);
+    void workspaceLayoutSettled(qulonglong revision);
 
 private:
     void endTreeWhenVacated(TransientTileController *controller);

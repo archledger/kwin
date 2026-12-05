@@ -5,6 +5,7 @@
 
 #include "transienttilingapi.h"
 
+#include "core/output.h"
 #include "options.h"
 #include "tiles/tile.h"
 #include "tiles/tilemanager.h"
@@ -12,6 +13,9 @@
 #include "virtualdesktops.h"
 #include "window.h"
 #include "workspace.h"
+
+#include <KLocalizedString>
+#include <KNotification>
 
 namespace KWin
 {
@@ -25,6 +29,8 @@ TransientTilingApi::TransientTilingApi(Workspace *workspace, QObject *parent)
     auto controller = workspace->transientTileController();
     if (controller) {
         connect(controller, &TransientTileController::treeChanged, this, &TransientTilingApi::treeChanged);
+        connect(controller, &TransientTileController::workspaceLayoutMismatch, this, &TransientTilingApi::workspaceLayoutMismatch);
+        connect(controller, &TransientTileController::workspaceLayoutSettled, this, &TransientTilingApi::workspaceLayoutSettled);
     }
 }
 
@@ -202,6 +208,83 @@ int TransientTilingApi::placeStackWindow(int generation, Window *window, const Q
         return -1;
     }
     return static_cast<int>(controller->placeStackWindow(generation, window, cell, QUuid(providerToken)));
+}
+
+int TransientTilingApi::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
+                                             bool restore, const QString &providerToken)
+{
+    auto *controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QUuid provider(providerToken);
+    if (!controller || provider.isNull() || provider.toString() != providerToken) {
+        return static_cast<int>(TransientTileController::Result::Refused);
+    }
+    QList<TransientTileController::WorkspaceFrame> frames;
+    for (const auto &cell : cells) {
+        const auto entry = cell.toMap();
+        const QUuid id(entry.value(QStringLiteral("id")).toString());
+        const auto frame = entry.value(QStringLiteral("frame"));
+        if (id.isNull() || !frame.canConvert<QRectF>()) {
+            return static_cast<int>(TransientTileController::Result::InvalidGeometry);
+        }
+        frames.push_back({id, frame.toRectF()});
+    }
+    return static_cast<int>(controller->applyWorkspaceLayout(output, desktop, frames, restore, provider));
+}
+
+QVariantMap TransientTilingApi::applyWorkspaceLayoutDetailed(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
+                                                             bool restore, const QString &providerToken)
+{
+    const int result = applyWorkspaceLayout(output, desktop, cells, restore, providerToken);
+    return {
+        {QStringLiteral("result"), result},
+        {QStringLiteral("revision"), result == 0 ? static_cast<qlonglong>(m_workspace->transientTileController()->workspaceLayoutRevision()) : 0},
+    };
+}
+
+int TransientTilingApi::workspaceLayoutStatus(qulonglong revision) const
+{
+    return m_workspace && m_workspace->transientTileController()
+        ? m_workspace->transientTileController()->workspaceLayoutStatus(revision)
+        : 0;
+}
+
+QSizeF TransientTilingApi::workspaceLayoutMinimum(Window *window) const
+{
+    return TransientTileController::workspaceLayoutMinimum(window);
+}
+
+bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput *output, VirtualDesktop *desktop,
+                                                   const QString &providerToken)
+{
+    const QUuid provider(providerToken);
+    const auto current = [this, provider, window = QPointer(window), output = QPointer(output), desktop = QPointer(desktop)]() {
+        const auto writer = m_workspace ? m_workspace->placementWriter() : nullptr;
+        return writer && writer->isProviderRegistered(provider) && window && output && desktop
+            && m_workspace->outputs().contains(output) && VirtualDesktopManager::self()->desktops().contains(desktop)
+            && !window->isDeleted() && window->isOnCurrentActivity() && window->isOnDesktop(desktop)
+            && window->moveResizeOutput() == output;
+    };
+    if (provider.isNull() || provider.toString() != providerToken || !current()) {
+        return false;
+    }
+
+    auto notification = new KNotification(QStringLiteral("notification"));
+    notification->setComponentName(QStringLiteral("plasma_workspace"));
+    notification->setIconName(QStringLiteral("preferences-system-windows"));
+    notification->setTitle(i18n("Workspace Layout"));
+    notification->setText(i18n("The new window opened on %1.", desktop->name().toHtmlEscaped()));
+    auto action = notification->addAction(i18n("Switch to Desktop"));
+    connect(action, &KNotificationAction::activated, this, [this, current, window, output, desktop]() {
+        if (!current()) {
+            return;
+        }
+        VirtualDesktopManager::self()->setCurrent(desktop, output);
+        if (current()) {
+            m_workspace->activateWindow(window, true);
+        }
+    });
+    notification->sendEvent();
+    return true;
 }
 
 QVariantMap TransientTilingApi::resizeMasterWidth(int generation, Window *window, qreal relativeWidth,

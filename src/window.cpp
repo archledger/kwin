@@ -5475,7 +5475,7 @@ Window::ConfigurePlacementPolicy Window::configurePlacementPolicy(const Geometry
     if (isDeleted()) {
         return ConfigurePlacementPolicy::ContentOnly;
     }
-    if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.kind == GeometryRequestOrigin::Kind::LayoutStackRestore)
+    if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.hasLayoutProvider())
         && origin != m_geometryRequestOrigin) {
         // Late automatic content may arrive, but the newer request has placement authority.
         return ConfigurePlacementPolicy::ContentOnly;
@@ -5674,6 +5674,19 @@ Window::TransientRestorationState Window::transientRestorationState() const
         return TransientRestorationState::RestoringPublished;
     }
     return TransientRestorationState::RestoringPending;
+}
+
+bool Window::workspaceLayoutPendingGeneration(quint64 generation) const
+{
+    return false;
+}
+
+void Window::observeWorkspaceLayoutCommit(const QRectF &frame, bool acknowledged, bool hasBuffer,
+                                          const GeometryRequestOrigin &origin)
+{
+    if (auto controller = workspace()->transientTileController()) {
+        controller->commitWorkspaceLayout(this, frame, acknowledged, hasBuffer, origin);
+    }
 }
 
 bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)

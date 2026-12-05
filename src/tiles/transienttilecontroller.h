@@ -67,6 +67,19 @@ public:
     bool layoutTransitionTreeIsCurrent(quint64 generation) const;
     bool restoreLayoutMasterWindow(quint64 generation, Window *window, const QUuid &provider);
     bool restoreLayoutStackWindow(quint64 generation, Window *window, const RectF &frame, const QUuid &provider);
+    struct WorkspaceFrame
+    {
+        QUuid id;
+        RectF frame;
+    };
+    Result applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QList<WorkspaceFrame> &frames,
+                                bool restore, const QUuid &provider);
+    static QSizeF workspaceLayoutMinimum(Window *window);
+    quint64 workspaceLayoutRevision() const
+    {
+        return m_workspaceLayoutRevision;
+    }
+    int workspaceLayoutStatus(qulonglong revision) const;
 
     quint64 generation() const;
     Tile *rootTile() const;
@@ -78,8 +91,39 @@ public:
 
 Q_SIGNALS:
     void treeChanged();
+    void workspaceLayoutMismatch(qulonglong revision, const QRectF &frame);
+    void workspaceLayoutSettled(qulonglong revision);
 
 private:
+    friend class XdgSurfaceWindow;
+    friend class XdgToplevelWindow;
+    struct WorkspaceEntry
+    {
+        QPointer<Window> window;
+        quint64 geometryGeneration;
+        quint64 revision;
+        RectF target;
+        bool restore;
+        bool acknowledged = false;
+        QMetaObject::Connection destroyed;
+    };
+    struct WorkspaceLayoutBatch
+    {
+        QSet<QUuid> pending;
+        int status = 0; // Pending, settled, mismatched, superseded.
+    };
+    quint64 m_workspaceLayoutRevision = 0;
+    QMap<quint64, WorkspaceLayoutBatch> m_workspaceLayoutBatches;
+    QHash<QUuid, WorkspaceEntry> m_workspaceLayoutEntries;
+
+    void trackWorkspaceLayoutWindow(Window *window, quint64 geometryGeneration, const RectF &target, bool restore);
+    void clearWorkspaceLayoutEntry(const QUuid &id, quint64 revision);
+    void settleWorkspaceLayoutWindow(const QUuid &id);
+    void cancelWorkspaceLayoutBatch(quint64 revision);
+    void commitWorkspaceLayout(Window *window, const QRectF &frame, bool acknowledged, bool hasBuffer,
+                               const Window::GeometryRequestOrigin &origin);
+    std::optional<RectF> pendingWorkspaceLayoutTarget(const Window *window, const Window::GeometryRequestOrigin &origin) const;
+    void pruneWorkspaceLayoutPending(quint64 revision);
     friend class TransientTile;
     friend class Window;
     class Mutation;
