@@ -170,6 +170,30 @@ int TransientTilingApi::admitTile(int generation, Window *window, const QString 
     return static_cast<int>(result);
 }
 
+bool TransientTilingApi::enableLayoutTransitions(int generation, const QString &providerToken)
+{
+    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QUuid provider(providerToken);
+    return controller && generation > 0 && provider.toString() == providerToken
+        && controller->enableLayoutTransitions(generation, provider);
+}
+
+bool TransientTilingApi::restoreLayoutMasterWindow(int generation, Window *window, const QString &providerToken)
+{
+    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QUuid provider(providerToken);
+    return controller && generation > 0 && provider.toString() == providerToken
+        && controller->restoreLayoutMasterWindow(generation, window, provider);
+}
+
+bool TransientTilingApi::restoreLayoutStackWindow(int generation, Window *window, const QRectF &frame, const QString &providerToken)
+{
+    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QUuid provider(providerToken);
+    return controller && generation > 0 && provider.toString() == providerToken
+        && controller->restoreLayoutStackWindow(generation, window, frame, provider);
+}
+
 int TransientTilingApi::placeStackWindow(int generation, Window *window, const QRectF &cell,
                                          const QString &providerToken)
 {

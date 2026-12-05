@@ -416,16 +416,19 @@ QPointF SeatInterface::pointerPos() const
     return d->globalPointer.pos;
 }
 
-std::optional<QPointF> SeatInterfacePrivate::updatePointerPosition(const QPointF &pos)
+std::optional<QPointF> SeatInterfacePrivate::updatePointerPosition(const QPointF &pos, bool reproject)
 {
     if (!pointer) {
         return std::nullopt;
     }
     if (globalPointer.pos == pos) {
-        return std::nullopt;
+        if (!reproject) {
+            return std::nullopt;
+        }
+    } else {
+        globalPointer.pos = pos;
+        Q_EMIT q->pointerPosChanged(pos);
     }
-    globalPointer.pos = pos;
-    Q_EMIT q->pointerPosChanged(pos);
 
     SurfaceInterface *focusedSurface = globalPointer.focus.surface;
     if (!focusedSurface) {
@@ -476,6 +479,14 @@ void SeatInterface::notifyPointerMotion(const QPointF &pos)
     }
 }
 
+void SeatInterface::refreshPointerPosition()
+{
+    if (const auto localPosition = d->updatePointerPosition(d->globalPointer.pos, true)) {
+        d->pointer->sendMotion(*localPosition);
+        notifyPointerFrame();
+    }
+}
+
 void SeatInterface::notifyPointerWarp(const QPointF &pos)
 {
     if (const auto localPosition = d->updatePointerPosition(pos)) {
@@ -499,7 +510,9 @@ void SeatInterface::setDragTarget(AbstractDropHandler *dropTarget,
                                   const QMatrix4x4 &inputTransformation)
 {
     if (surface == d->drag.surface) {
-        // no change
+        if (surface) {
+            d->drag.transformation = inputTransformation;
+        }
         return;
     }
     const quint32 serial = d->display->nextSerial();
@@ -997,29 +1010,27 @@ TouchPoint::TouchPoint(qint32 id, quint32 serial, SurfaceInterface *surface, Sea
 {
 }
 
-void TouchPoint::setSurfacePosition(const QPointF &surfacePosition)
+TouchPoint *SeatInterface::notifyTouchDown(SurfaceInterface *surface, const QPointF &surfacePosition, qint32 id, const QPointF &globalPosition)
 {
-    offset = surfacePosition;
-    transformation = QMatrix4x4();
+    QMatrix4x4 transformation;
     transformation.translate(-surfacePosition.x(), -surfacePosition.y());
+    return notifyTouchDown(surface, transformation, id, globalPosition);
 }
 
-TouchPoint *SeatInterface::notifyTouchDown(SurfaceInterface *surface, const QPointF &surfacePosition, qint32 id, const QPointF &globalPosition)
+TouchPoint *SeatInterface::notifyTouchDown(SurfaceInterface *surface, const QMatrix4x4 &transformation, qint32 id, const QPointF &globalPosition)
 {
     Q_ASSERT(!d->touchPoints.contains(id));
     if (!d->touch || !surface) {
         return {};
     }
 
-    const auto [effectiveTouchedSurface, pos] = surface->mapToInputSurface(globalPosition - surfacePosition);
+    const auto [effectiveTouchedSurface, pos] = surface->mapToInputSurface(transformation.map(globalPosition));
     const quint32 serial = display()->nextSerial();
     d->touch->sendDown(effectiveTouchedSurface, id, serial, pos);
 
     auto touchPoint = std::make_unique<TouchPoint>(id, serial, surface, this);
     touchPoint->position = globalPosition;
-    touchPoint->offset = surfacePosition;
-    touchPoint->transformation = QMatrix4x4();
-    touchPoint->transformation.translate(-surfacePosition.x(), -surfacePosition.y());
+    touchPoint->transformation = transformation;
 
     auto r = touchPoint.get();
     d->touchPoints[id] = std::move(touchPoint);
@@ -1042,7 +1053,7 @@ void SeatInterface::notifyTouchMotion(qint32 id, const QPointF &globalPosition)
     touchPoint->position = globalPosition;
 
     if (touchPoint->surface) {
-        const auto [effectiveTouchedSurface, pos] = touchPoint->surface->mapToInputSurface(globalPosition - touchPoint->offset);
+        const auto [effectiveTouchedSurface, pos] = touchPoint->surface->mapToInputSurface(touchPoint->transformation.map(globalPosition));
         d->touch->sendMotion(effectiveTouchedSurface, id, pos);
     }
 
