@@ -5,6 +5,8 @@
 
 #include "transienttilingapi.h"
 
+#include "config-kwin.h"
+
 #include "core/output.h"
 #include "options.h"
 #include "tiles/tile.h"
@@ -14,8 +16,10 @@
 #include "window.h"
 #include "workspace.h"
 
+#if KWIN_BUILD_NOTIFICATIONS
 #include <KLocalizedString>
 #include <KNotification>
+#endif
 
 namespace KWin
 {
@@ -210,15 +214,20 @@ int TransientTilingApi::placeStackWindow(int generation, Window *window, const Q
     return static_cast<int>(controller->placeStackWindow(generation, window, cell, QUuid(providerToken)));
 }
 
-int TransientTilingApi::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
-                                             bool restore, const QString &providerToken)
+namespace
 {
-    auto *controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+
+int applyWorkspaceLayoutWithRevision(Workspace *workspace, LogicalOutput *output, VirtualDesktop *desktop,
+                                     const QVariantList &cells, bool restore, const QString &providerToken,
+                                     quint64 *revisionOut)
+{
+    auto *controller = workspace ? workspace->transientTileController() : nullptr;
     const QUuid provider(providerToken);
     if (!controller || provider.isNull() || provider.toString() != providerToken) {
         return static_cast<int>(TransientTileController::Result::Refused);
     }
     QList<TransientTileController::WorkspaceFrame> frames;
+    frames.reserve(cells.size());
     for (const auto &cell : cells) {
         const auto entry = cell.toMap();
         const QUuid id(entry.value(QStringLiteral("id")).toString());
@@ -228,16 +237,25 @@ int TransientTilingApi::applyWorkspaceLayout(LogicalOutput *output, VirtualDeskt
         }
         frames.push_back({id, frame.toRectF()});
     }
-    return static_cast<int>(controller->applyWorkspaceLayout(output, desktop, frames, restore, provider));
+    return static_cast<int>(controller->applyWorkspaceLayout(output, desktop, frames, restore, provider, revisionOut));
+}
+
+} // namespace
+
+int TransientTilingApi::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
+                                             bool restore, const QString &providerToken)
+{
+    return applyWorkspaceLayoutWithRevision(m_workspace, output, desktop, cells, restore, providerToken, nullptr);
 }
 
 QVariantMap TransientTilingApi::applyWorkspaceLayoutDetailed(LogicalOutput *output, VirtualDesktop *desktop, const QVariantList &cells,
                                                              bool restore, const QString &providerToken)
 {
-    const int result = applyWorkspaceLayout(output, desktop, cells, restore, providerToken);
+    quint64 revision = 0;
+    const int result = applyWorkspaceLayoutWithRevision(m_workspace, output, desktop, cells, restore, providerToken, &revision);
     return {
         {QStringLiteral("result"), result},
-        {QStringLiteral("revision"), result == 0 ? static_cast<qlonglong>(m_workspace->transientTileController()->workspaceLayoutRevision()) : 0},
+        {QStringLiteral("revision"), result == 0 ? static_cast<qlonglong>(revision) : 0},
     };
 }
 
@@ -245,7 +263,7 @@ int TransientTilingApi::workspaceLayoutStatus(qulonglong revision) const
 {
     return m_workspace && m_workspace->transientTileController()
         ? m_workspace->transientTileController()->workspaceLayoutStatus(revision)
-        : 0;
+        : -1;
 }
 
 QSizeF TransientTilingApi::workspaceLayoutMinimum(Window *window) const
@@ -268,6 +286,7 @@ bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput
         return false;
     }
 
+#if KWIN_BUILD_NOTIFICATIONS
     auto notification = new KNotification(QStringLiteral("notification"));
     notification->setComponentName(QStringLiteral("plasma_workspace"));
     notification->setIconName(QStringLiteral("preferences-system-windows"));
@@ -285,6 +304,9 @@ bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput
     });
     notification->sendEvent();
     return true;
+#else
+    return false;
+#endif
 }
 
 QVariantMap TransientTilingApi::resizeMasterWidth(int generation, Window *window, qreal relativeWidth,

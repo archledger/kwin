@@ -73,7 +73,7 @@ public:
         RectF frame;
     };
     Result applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop, const QList<WorkspaceFrame> &frames,
-                                bool restore, const QUuid &provider);
+                                bool restore, const QUuid &provider, quint64 *revisionOut = nullptr);
     static QSizeF workspaceLayoutMinimum(Window *window);
     quint64 workspaceLayoutRevision() const
     {

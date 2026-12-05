@@ -950,7 +950,7 @@ int TransientTileController::workspaceLayoutStatus(qulonglong revision) const
 
 TransientTileController::Result TransientTileController::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop,
                                                                               const QList<WorkspaceFrame> &frames, bool restore,
-                                                                              const QUuid &provider)
+                                                                              const QUuid &provider, quint64 *revisionOut)
 {
     auto *ws = workspace();
     const QPointer<TransientPlacementWriter> writer(ws->placementWriter());
@@ -1046,8 +1046,8 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         return eligible(entry.window, true) && entry.window->isMinimized() == entry.minimized
             && entry.window->geometryRequestIsCurrent(generation);
     };
-    ++m_workspaceLayoutRevision;
-    m_workspaceLayoutBatches.insert(m_workspaceLayoutRevision, {});
+    const quint64 revision = ++m_workspaceLayoutRevision;
+    m_workspaceLayoutBatches.insert(revision, {});
     while (m_workspaceLayoutBatches.size() > 64) {
         auto oldest = m_workspaceLayoutBatches.begin();
         while (oldest != m_workspaceLayoutBatches.end() && oldest.value().status == 0) {
@@ -1060,7 +1060,7 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
     }
     auto prune = qScopeGuard([&]() {
         if (controller) {
-            pruneWorkspaceLayoutPending(m_workspaceLayoutRevision);
+            pruneWorkspaceLayoutPending(revision);
         }
     });
     qsizetype dispatched = 0;
@@ -1068,7 +1068,7 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         if (!controller) {
             return;
         }
-        cancelWorkspaceLayoutBatch(m_workspaceLayoutRevision);
+        cancelWorkspaceLayoutBatch(revision);
         // A geometry signal can change another member mid-dispatch. Undo only the
         // requests this batch still owns, leaving the newer request alone.
         while (dispatched > 0) {
@@ -1101,7 +1101,13 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         return Result::Superseded;
     }
     rollback.dismiss();
+    if (revisionOut) {
+        *revisionOut = revision;
+    }
     for (const auto &entry : pending) {
+        if (!controller) {
+            break;
+        }
         if (entry.window && m_workspaceLayoutEntries.contains(entry.window->internalId())
             && entry.window->frameGeometry() == entry.window->moveResizeGeometry()
             && !entry.window->workspaceLayoutPendingGeneration(entry.geometryGeneration + 1)) {
@@ -1109,7 +1115,9 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         }
     }
     prune.dismiss();
-    pruneWorkspaceLayoutPending(m_workspaceLayoutRevision);
+    if (controller) {
+        pruneWorkspaceLayoutPending(revision);
+    }
     return Result::Accepted;
 }
 
