@@ -161,6 +161,20 @@ void XdgSurfaceWindow::sendConfigure()
     m_configureEvents.append(configureEvent);
 }
 
+bool XdgSurfaceWindow::workspaceLayoutPendingGeneration(quint64 generation) const
+{
+    if (m_configureTimer->isActive() && m_geometryRequestOrigin.geometryGeneration == generation) {
+        return true;
+    }
+    for (const auto *event : std::as_const(m_configureEvents)) {
+        if (event->origin.geometryGeneration == generation) {
+            return true;
+        }
+    }
+    return (m_lastAcknowledgedConfigure && m_lastAcknowledgedConfigure->origin.geometryGeneration == generation)
+        || (m_pendingContentState && m_lastContentOrigin.geometryGeneration == generation);
+}
+
 void XdgSurfaceWindow::handleConfigureAcknowledged(quint32 serial)
 {
     m_lastAcknowledgedConfigureSerial = serial;
@@ -247,6 +261,8 @@ void XdgSurfaceWindow::handleCommit()
         }
     }
 
+    const bool acknowledged = lastAcknowledgedConfigure() != nullptr;
+    const auto acknowledgedOrigin = m_lastContentOrigin;
     handleRoleCommit();
     if (!current()) {
         return;
@@ -259,6 +275,11 @@ void XdgSurfaceWindow::handleCommit()
     retired.push_back(std::move(m_lastAcknowledgedConfigure));
     dispose();
     completedContent.reset();
+    if (!current()) {
+        return;
+    }
+
+    observeWorkspaceLayoutCommit(QRectF(frameGeometry()), acknowledged, surface()->commitHasBufferAttachment(), acknowledgedOrigin);
     if (!current()) {
         return;
     }
@@ -369,7 +390,7 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
     };
     const auto refreshStackContentOrigin = [this]() {
         const auto origin = m_configureEvents.isEmpty() ? m_lastContentOrigin : m_configureEvents.constLast()->origin;
-        if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.kind == GeometryRequestOrigin::Kind::LayoutStackRestore)
+        if ((origin.kind == GeometryRequestOrigin::Kind::StackPlacement || origin.hasLayoutProvider())
             && origin != m_geometryRequestOrigin) {
             // Without a new configure the client would keep committing in the old stack
             // lineage, even on a later spontaneous resize. Let it adopt the new request.
@@ -488,6 +509,7 @@ void XdgSurfaceWindow::notifyAcceptedLayoutTransition(const GeometryRequestOrigi
         }
         break;
     }
+    case GeometryRequestOrigin::Kind::WorkspaceLayout:
     case GeometryRequestOrigin::Kind::LayoutStackRestore: {
         const auto writer = workspace()->placementWriter();
         if (!writer || !writer->isProviderRegistered(origin.authority.provider)) {
@@ -1030,6 +1052,15 @@ void XdgToplevelWindow::handleRoleCommit()
     const XdgSurfaceConfigure *acknowledgedConfigure = lastAcknowledgedConfigure();
     // An obsolete restoration's configure (ContentOnly) contributes its content, never its position.
     const XdgSurfaceConfigure *placement = configurePlacementPolicy(origin) != ConfigurePlacementPolicy::ContentOnly ? acknowledgedConfigure : nullptr;
+    const auto workspaceTarget = [&]() -> std::optional<RectF> {
+        if (acknowledgedConfigure || origin.kind != GeometryRequestOrigin::Kind::WorkspaceLayout
+            || configurePlacementPolicy(origin) == ConfigurePlacementPolicy::ContentOnly) {
+            return std::nullopt;
+        }
+        const auto controller = workspace()->transientTileController();
+        return controller ? controller->pendingWorkspaceLayoutTarget(this, origin) : std::nullopt;
+    }();
+    const std::optional<RectF> targetBounds = placement ? std::optional<RectF>(placement->bounds) : workspaceTarget;
     RectF frameGeometry(pos(), clientSizeToFrameSize(m_windowGeometry.size()));
     if (fullscreen) {
         if (placement) {
@@ -1042,6 +1073,13 @@ void XdgToplevelWindow::handleRoleCommit()
     } else {
         if (placement) {
             frameGeometry = placement->gravity.apply(frameGeometry, placement->bounds);
+            if (!m_isUnrestricted) {
+                if (const auto anchor = confineInteractiveMove(frameGeometry)) {
+                    frameGeometry.moveTopLeft(*anchor);
+                }
+            }
+        } else if (workspaceTarget) {
+            frameGeometry = preferredConfigureGravity().apply(frameGeometry, *workspaceTarget);
             if (!m_isUnrestricted) {
                 if (const auto anchor = confineInteractiveMove(frameGeometry)) {
                     frameGeometry.moveTopLeft(*anchor);
@@ -1066,11 +1104,14 @@ void XdgToplevelWindow::handleRoleCommit()
     // at 542,362 came back 200.79999999999995 wide for a floating frame of 200.8 at 125%. The
     // configure's own rectangle is published then, so a restoration returns the floating
     // frame it saved bit for bit, and a tiled window stands on the frame it was admitted to.
-    if (placement && !fullscreen && !isInteractiveMove() && frameGeometry != placement->bounds
-        && samePixels(frameGeometry, placement->bounds, targetScale())) {
-        frameGeometry = placement->bounds;
+    if (targetBounds && !fullscreen && !isInteractiveMove() && frameGeometry != *targetBounds
+        && samePixels(frameGeometry, *targetBounds, targetScale())) {
+        frameGeometry = *targetBounds;
     }
-    const bool matchesLayoutTarget = origin.layoutTransition && placement && frameGeometry == placement->bounds;
+    const bool matchesLayoutTarget = origin.layoutTransition && targetBounds
+        && (frameGeometry == *targetBounds
+            || (origin.kind == GeometryRequestOrigin::Kind::WorkspaceLayout
+                && matchesWorkspaceLayoutFrame(frameGeometry, *targetBounds)));
 
     // A suspended toplevel can acknowledge a resize with a state-only commit while retaining
     // its current content size. Keep the ordinary requested size so resuming can configure
@@ -1080,7 +1121,14 @@ void XdgToplevelWindow::handleRoleCommit()
         && !surface()->commitHasBufferAttachment()
         && samePixels(frameGeometry.size(), m_frameGeometry.size(), targetScale())
         && !samePixels(frameGeometry.size(), moveResizeGeometry().size(), targetScale());
-    const bool synchronized = keepSuspendedResize || synchronizeCommittedGeometry(frameGeometry, origin, generation);
+    // A workspace-layout window that acknowledges a resize without attaching a new buffer
+    // keeps its requested target until the matching (or mismatched) buffer commit arrives.
+    const bool keepWorkspaceLayoutResize = origin.kind == GeometryRequestOrigin::Kind::WorkspaceLayout
+        && targetBounds.has_value()
+        && !surface()->commitHasBufferAttachment()
+        && !samePixels(frameGeometry.size(), targetBounds->size(), targetScale());
+    const bool synchronized = keepSuspendedResize || keepWorkspaceLayoutResize
+        || synchronizeCommittedGeometry(frameGeometry, origin, generation);
     if (!configureCommitIsCurrent(generation)) {
         return;
     }
@@ -1171,6 +1219,28 @@ bool XdgToplevelWindow::canStartTransientRestoreRequest(const RectF &target) con
     return noPendingGravity && isTransientTileTargetFeasible(target);
 }
 
+bool XdgToplevelWindow::matchesWorkspaceLayoutFrame(const RectF &frame, const RectF &target) const
+{
+    if (frame == target) {
+        return true;
+    }
+    if (isDeleted() || !surface() || !m_shellSurface) {
+        return false;
+    }
+    const qreal scale = targetScale();
+    if (!std::isfinite(scale) || scale <= 0) {
+        return false;
+    }
+    if (!samePixels(frame.x(), target.x(), scale) || !samePixels(frame.y(), target.y(), scale)) {
+        return false;
+    }
+    const QSizeF requestedClient = surface()->snappedSize(requestedDeviceClientSize(target.size(), scale));
+    const QSizeF committedClient = surface()->snappedSize(m_shellSurface->xdgSurface()->windowGeometry().size());
+    return committedClient == requestedClient
+        && std::abs(std::round(frame.width() * scale) - std::round(target.width() * scale)) <= 1.0
+        && std::abs(std::round(frame.height() * scale) - std::round(target.height() * scale)) <= 1.0;
+}
+
 bool XdgToplevelWindow::isTransientTileTargetFeasible(const RectF &target) const
 {
     if (isDeleted() || !isNormalWindow() || !isMovable() || !isResizable() || isInteractiveMoveResize()
@@ -1178,6 +1248,15 @@ bool XdgToplevelWindow::isTransientTileTargetFeasible(const RectF &target) const
         return false;
     }
     return isTransientRestoreFrameFeasible(target);
+}
+
+bool XdgToplevelWindow::isWorkspaceLayoutRestoreTargetFeasible(const RectF &target) const
+{
+    if (isDeleted() || !isNormalWindow() || !isMovable() || !isResizable() || isInteractiveMoveResize()
+        || isFullScreen() || isRequestedFullScreen() || maximizeMode() != MaximizeRestore || requestedMaximizeMode() != MaximizeRestore) {
+        return false;
+    }
+    return isTransientClientRestoreFrameFeasible(target);
 }
 
 RectF XdgToplevelWindow::transientTileFrame(const RectF &tile) const
@@ -1310,7 +1389,7 @@ RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
 {
     // The frame itself wherever the window reaches it: on the output it was taken on, and on
     // any other whose pixels it is on.
-    if (isDeleted() || !surface() || isTransientRestoreFrameFeasible(floating)) {
+    if (isDeleted() || !surface() || isTransientClientRestoreFrameFeasible(floating)) {
         return floating;
     }
     const qreal scale = nextTargetScale();
@@ -1328,7 +1407,7 @@ RectF XdgToplevelWindow::transientFloatingImage(const RectF &floating) const
     // it is.
     const QSizeF client = surface()->snappedSize(requestedDeviceClientSize(floating.size(), scale));
     const RectF image(floating.topLeft(), nextClientSizeToFrameSize(snapToPixels(client, scale)));
-    return isTransientRestoreFrameFeasible(image) ? image : floating;
+    return isTransientClientRestoreFrameFeasible(image) ? image : floating;
 }
 
 bool XdgToplevelWindow::isTransientTileFrame(const RectF &frame, const RectF &tile) const
@@ -1381,6 +1460,38 @@ bool XdgToplevelWindow::isTransientRestoreFrameFeasible(const RectF &target) con
     // is reachable all the same.
     const auto client = surface()->snappedSize(requestedDeviceClientSize(target.size(), scale));
     const auto roundTrip = nextClientSizeToFrameSize(snapToPixels(client, scale));
+    return samePixels(roundTrip, target.size(), scale);
+}
+
+bool XdgToplevelWindow::isTransientClientRestoreFrameFeasible(const RectF &target) const
+{
+    if (isDeleted() || !surface()) {
+        return false;
+    }
+    for (qreal value : {target.x(), target.y(), target.width(), target.height()}) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    if (target.width() <= 0 || target.height() <= 0) {
+        return false;
+    }
+    const qreal scale = nextTargetScale();
+    if (!std::isfinite(scale) || scale <= 0) {
+        return false;
+    }
+    // A floating window at its client minSize or maxSize can commit at a device-snapped frame
+    // slightly outside [minSize, maxSize] in logical pixels (for example 817 -> 816.75 or
+    // 818 -> 818.25 at 4/3). Validate size hints on the snapped client size that configure
+    // actually sends, while still requiring the exact frame round trip.
+    const QSizeF client = surface()->snappedSize(requestedDeviceClientSize(target.size(), scale));
+    if (!std::isfinite(client.width()) || !std::isfinite(client.height()) || client.width() <= 0 || client.height() <= 0) {
+        return false;
+    }
+    if (constrainClientSize(client) != client) {
+        return false;
+    }
+    const QSizeF roundTrip = nextClientSizeToFrameSize(snapToPixels(client, scale));
     return samePixels(roundTrip, target.size(), scale);
 }
 

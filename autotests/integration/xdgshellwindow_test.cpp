@@ -480,6 +480,14 @@ private Q_SLOTS:
     void testLayoutTransitionSameSizeAdmission();
     void testLayoutTransitionSubsurfaceDragAndDecorationInput();
     void testLayoutTransitionIgnoresNonPrimaryView();
+    void testWorkspaceLayoutWithoutMaster();
+    void testWorkspaceLayoutCurrentCommitMismatch();
+    void testWorkspaceLayoutSameSizeOriginChange();
+    void testWorkspaceLayoutPendingSameGenerationConfigure();
+    void testWorkspaceLayoutFractionalCsdWindowGeometry();
+    void testWorkspaceLayoutFractionalMinimum();
+    void testWorkspaceLayoutFractionalRestoreImage();
+    void testWorkspaceLayoutFractionalBoundaryRestore();
     void testTransientTilingFacadeOwnedWidthRefusals();
     void testTransientTilingFacadeOwnedWidthRetiredProvider();
     void testTransientTilingFacadeOwnedWidthSuperseded_data();
@@ -14675,6 +14683,710 @@ void TestXdgShellWindow::testLayoutTransitionRestoredStackAllowsClientResize()
     // Ordinary spontaneous resizes keep the horizontal center of this floating window.
     QCOMPARE(window->frameGeometry(), RectF(120, 200.25, 420, 240));
     QCOMPARE(window->moveResizeGeometry(), window->frameGeometry());
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutWithoutMaster()
+{
+    using Result = TransientTileController::Result;
+    TilingFacade facade;
+    QObject provider;
+    const QString token = facade.registerProvider(&provider);
+    QVERIFY(!token.isEmpty());
+    QVERIFY(!facade.hasTree());
+
+    auto surfaceA = Test::createSurface();
+    auto toplevelA = Test::createXdgToplevelSurface(surfaceA.get());
+    auto *a = Test::renderAndWaitForShown(surfaceA.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(a);
+    auto surfaceB = Test::createSurface();
+    auto toplevelB = Test::createXdgToplevelSurface(surfaceB.get());
+    auto *b = Test::renderAndWaitForShown(surfaceB.get(), QSize(300, 220), Qt::red);
+    QVERIFY(b);
+    a->move(QPointF(50, 70));
+    b->move(QPointF(120, 100));
+    const QRectF floatA = a->frameGeometry();
+    const QRectF floatB = b->frameGeometry();
+    const QRectF tileA(4, 4, 300, 220);
+    const QRectF tileB(312, 4, 300, 220);
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const auto entry = [](Window *window, const QRectF &frame) {
+        return QVariantMap{{QStringLiteral("id"), window->internalId().toString()},
+                           {QStringLiteral("frame"), frame}};
+    };
+    const auto batch = [&](const QVariantList &cells, bool restore, const QString &authority, int &result) {
+        return QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayout", Q_RETURN_ARG(int, result),
+                                         Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                         Q_ARG(QVariantList, cells), Q_ARG(bool, restore), Q_ARG(QString, authority));
+    };
+    int result;
+    QVERIFY(batch({entry(a, tileA), entry(b, tileA)}, false, token, result));
+    QCOMPARE(result, int(Result::InvalidGeometry));
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+    QCOMPARE(b->frameGeometry(), RectF(floatB));
+    QVERIFY(batch({entry(a, tileA), entry(b, tileB)}, false, QUuid::createUuid().toString(), result));
+    QCOMPARE(result, int(Result::Refused));
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+
+    QVERIFY(batch({entry(a, tileA), entry(b, tileB)}, false, token, result));
+    QCOMPARE(result, int(Result::Accepted));
+    QVERIFY(!facade.hasTree());
+    QCOMPARE(a->frameGeometry(), RectF(tileA));
+    QCOMPARE(b->frameGeometry(), RectF(tileB));
+    a->setMinimized(true);
+    QVERIFY(batch({entry(a, tileA.translated(0, 20)), entry(b, tileB)}, false, token, result));
+    QCOMPARE(result, int(Result::Accepted));
+    QVERIFY(a->isMinimized());
+    QVERIFY(batch({entry(a, floatA), entry(b, floatB)}, true, token, result));
+    QCOMPARE(result, int(Result::Accepted));
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+    QCOMPARE(b->frameGeometry(), RectF(floatB));
+    a->setMinimized(false);
+
+    const QPointF newerPosition(190, 200);
+    const auto supersede = connect(a, &Window::frameGeometryChanged, b, [b, newerPosition]() {
+        b->move(newerPosition);
+    }, Qt::SingleShotConnection);
+    QVERIFY(batch({entry(a, tileA), entry(b, tileB)}, false, token, result));
+    disconnect(supersede);
+    QCOMPARE(result, int(Result::Superseded));
+    QCOMPARE(b->frameGeometry().topLeft(), newerPosition);
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+
+    const auto minimize = connect(a, &Window::frameGeometryChanged, a, [a]() {
+        a->setMinimized(true);
+    }, Qt::SingleShotConnection);
+    QVERIFY(batch({entry(a, tileA), entry(b, tileB)}, false, token, result));
+    disconnect(minimize);
+    QCOMPARE(result, int(Result::Superseded));
+    QVERIFY(a->isMinimized());
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+    a->setMinimized(false);
+
+    QSignalSpy configured(toplevelA->xdgSurface(), &Test::XdgSurface::configureRequested);
+    const QRectF pendingTile(4, 4, 420, 260);
+    QVERIFY(batch({entry(a, pendingTile)}, false, token, result));
+    QCOMPARE(result, int(Result::Accepted));
+    QTRY_VERIFY(!configured.isEmpty());
+    const quint32 stale = configured.last().at(0).toUInt();
+    configured.clear();
+    QVERIFY(batch({entry(a, floatA)}, true, token, result));
+    QCOMPARE(result, int(Result::Accepted));
+    QTRY_VERIFY(!configured.isEmpty());
+    const quint32 restoration = configured.last().at(0).toUInt();
+    QVERIFY(stale != restoration);
+    toplevelA->xdgSurface()->ack_configure(stale);
+    Test::render(surfaceA.get(), pendingTile.size().toSize(), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(a->frameGeometry().topLeft(), floatA.topLeft());
+    QCOMPARE(a->moveResizeGeometry(), RectF(floatA));
+    toplevelA->xdgSurface()->ack_configure(restoration);
+    Test::render(surfaceA.get(), floatA.size().toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutCurrentCommitMismatch()
+{
+    using Result = TransientTileController::Result;
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+    auto surfaceA = Test::createSurface();
+    auto toplevelA = Test::createXdgToplevelSurface(surfaceA.get());
+    auto *a = Test::renderAndWaitForShown(surfaceA.get(), QSize(300, 220), Qt::blue);
+    auto surfaceB = Test::createSurface();
+    auto toplevelB = Test::createXdgToplevelSurface(surfaceB.get());
+    auto *b = Test::renderAndWaitForShown(surfaceB.get(), QSize(300, 220), Qt::red);
+    QVERIFY(a && b);
+    a->move(QPointF(50, 70));
+    b->move(QPointF(120, 100));
+    const QRectF floatA = a->frameGeometry();
+    const QRectF floatB = b->frameGeometry();
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const auto frame = [](Window *window, const QRectF &rect) {
+        return QVariantMap{{QStringLiteral("id"), window->internalId().toString()},
+                           {QStringLiteral("frame"), rect}};
+    };
+    const auto apply = [&](const QVariantList &cells, bool restore, VirtualDesktop *targetDesktop = nullptr) -> QVariantMap {
+        QVariantMap result;
+        QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, result),
+                                  Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, targetDesktop ? targetDesktop : desktop),
+                                  Q_ARG(QVariantList, cells), Q_ARG(bool, restore), Q_ARG(QString, token.toString()));
+        return result;
+    };
+    const auto status = [&](qulonglong revision) {
+        int result = -1;
+        if (!QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, result), Q_ARG(qulonglong, revision))) {
+            return -1;
+        }
+        return result;
+    };
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+    QSignalSpy settledSpy(facade.api, SIGNAL(workspaceLayoutSettled(qulonglong)));
+
+    const auto first = apply({frame(a, QRectF(4, 4, 300, 220)), frame(b, QRectF(312, 4, 300, 220))}, false);
+    QCOMPARE(first.value(QStringLiteral("result")), int(Result::Accepted));
+    QVERIFY(first.value(QStringLiteral("revision")).toULongLong() > 0);
+    QCOMPARE(status(first.value(QStringLiteral("revision")).toULongLong()), 1);
+    const auto second = apply({frame(a, QRectF(4, 4, 420, 260)), frame(b, QRectF(432, 4, 424, 260))}, false);
+    const auto secondRevision = second.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(secondRevision > first.value(QStringLiteral("revision")).toULongLong());
+    QCOMPARE(second.value(QStringLiteral("result")), int(Result::Accepted));
+    QCOMPARE(status(secondRevision), 0);
+    QSignalSpy configuredA(toplevelA->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy configuredB(toplevelB->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QTRY_VERIFY(!configuredA.isEmpty() && !configuredB.isEmpty());
+
+    toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+    Test::render(surfaceA.get(), QSize(420, 260), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(secondRevision), 0);
+    QCOMPARE(mismatches.size(), 0);
+    toplevelB->xdgSurface()->ack_configure(configuredB.last().at(0).toUInt());
+    Test::render(surfaceB.get(), QSize(544, 260), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(b->frameGeometry(), RectF(432, 4, 544, 260));
+    QCOMPARE(status(secondRevision), 2);
+    QCOMPARE(mismatches.size(), 1);
+    QCOMPARE(mismatches.first().at(0).toULongLong(), secondRevision);
+    QCOMPARE(mismatches.first().at(1).toRectF(), QRectF(432, 4, 544, 260));
+
+    const auto ackedA = configuredA.last().at(0).toUInt();
+    const auto ackedB = configuredB.last().at(0).toUInt();
+    const auto third = apply({frame(a, floatA), frame(b, floatB)}, true);
+    const auto thirdRevision = third.value(QStringLiteral("revision")).toULongLong();
+    QCOMPARE(third.value(QStringLiteral("result")), int(Result::Accepted));
+    QVERIFY(thirdRevision > secondRevision);
+    QTRY_VERIFY(configuredA.last().at(0).toUInt() > ackedA
+                && configuredB.last().at(0).toUInt() > ackedB);
+    toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+    toplevelB->xdgSurface()->ack_configure(configuredB.last().at(0).toUInt());
+    Test::render(surfaceA.get(), QSize(300, 220), Qt::blue);
+    Test::render(surfaceB.get(), QSize(300, 220), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(a->frameGeometry(), RectF(floatA));
+    QCOMPARE(b->frameGeometry(), RectF(floatB));
+    QCOMPARE(status(thirdRevision), 1);
+    QCOMPARE(mismatches.size(), 1);
+
+    // Independent desktops on one output keep independent revisions. An ACK without a new
+    // buffer does not decide the size, and an elder desktop does not lose that fence.
+    auto *secondDesktop = VirtualDesktopManager::self()->createVirtualDesktop(1, QStringLiteral("Second"));
+    QVERIFY(secondDesktop);
+    b->setDesktops({secondDesktop});
+    QVERIFY(VirtualDesktopManager::self()->setCurrent(secondDesktop, output));
+    const int ackCountA = configuredA.size();
+    const int ackCountB = configuredB.size();
+    const auto elder = apply({frame(a, QRectF(4, 4, 420, 260))}, false);
+    const auto elderRevision = elder.value(QStringLiteral("revision")).toULongLong();
+    const auto peer = apply({frame(b, QRectF(432, 4, 424, 260))}, false, secondDesktop);
+    const auto peerRevision = peer.value(QStringLiteral("revision")).toULongLong();
+    QCOMPARE(elder.value(QStringLiteral("result")), int(Result::Accepted));
+    QCOMPARE(peer.value(QStringLiteral("result")), int(Result::Accepted));
+    QVERIFY(peerRevision > elderRevision);
+    QCOMPARE(status(elderRevision), 0);
+    QCOMPARE(status(peerRevision), 0);
+    QTRY_VERIFY(configuredA.size() > ackCountA && configuredB.size() > ackCountB);
+
+    toplevelB->xdgSurface()->ack_configure(configuredB.last().at(0).toUInt());
+    surfaceB->commit();
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(elderRevision), 0);
+    QCOMPARE(status(peerRevision), 0);
+    QCOMPARE(mismatches.size(), 1);
+    toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+    Test::render(surfaceA.get(), QSize(480, 260), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(elderRevision), 2);
+    QCOMPARE(status(peerRevision), 0);
+    QCOMPARE(mismatches.size(), 2);
+    QCOMPARE(mismatches.last().at(0).toULongLong(), elderRevision);
+    Test::render(surfaceB.get(), QSize(424, 260), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(peerRevision), 1);
+    QCOMPARE(mismatches.size(), 2);
+
+    // A no-buffer ACK followed by a wrong-size buffer commit must still emit workspaceLayoutMismatch.
+    const int ackCountB2 = configuredB.size();
+    const auto peerWrong = apply({frame(b, QRectF(432, 4, 360, 240))}, false, secondDesktop);
+    const auto peerWrongRevision = peerWrong.value(QStringLiteral("revision")).toULongLong();
+    QCOMPARE(peerWrong.value(QStringLiteral("result")), int(Result::Accepted));
+    QCOMPARE(status(peerWrongRevision), 0);
+    QTRY_VERIFY(configuredB.size() > ackCountB2);
+    toplevelB->xdgSurface()->ack_configure(configuredB.last().at(0).toUInt());
+    surfaceB->commit();
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(peerWrongRevision), 0);
+    QCOMPARE(mismatches.size(), 2);
+    Test::render(surfaceB.get(), QSize(510, 240), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(peerWrongRevision), 2);
+    QCOMPARE(mismatches.size(), 3);
+    QCOMPARE(mismatches.last().at(0).toULongLong(), peerWrongRevision);
+    QCOMPARE(mismatches.last().at(1).toRectF(), QRectF(432, 4, 510, 240));
+
+    // A superseded batch must return revision 0 and never emit workspaceLayoutSettled.
+    const int settledBeforeSuperseded = settledSpy.size();
+    const auto supersedeConn = connect(b, &Window::frameGeometryChanged, b, [b]() {
+        b->move(QPointF(15, 25));
+    }, Qt::SingleShotConnection);
+    const auto supersededBatch = apply({frame(b, QRectF(440, 4, 510, 240))}, false, secondDesktop);
+    disconnect(supersedeConn);
+    QCOMPARE(supersededBatch.value(QStringLiteral("result")), int(Result::Superseded));
+    QCOMPARE(supersededBatch.value(QStringLiteral("revision")).toULongLong(), qulonglong(0));
+    QCOMPARE(b->frameGeometry().topLeft(), QPointF(15, 25));
+    QCOMPARE(settledSpy.size(), settledBeforeSuperseded);
+
+    // Unknown and evicted batch revisions must return unknown (-1), never pending (0).
+    QCOMPARE(status(0), -1);
+    const auto firstRevision = first.value(QStringLiteral("revision")).toULongLong();
+    for (int i = 0; i < 65; ++i) {
+        const auto batch = apply({}, false);
+        QCOMPARE(batch.value(QStringLiteral("result")), int(Result::Accepted));
+    }
+    QCOMPARE(status(firstRevision), -1);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutSameSizeOriginChange()
+{
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+
+    // Reach WorkspaceLayout from a committed legacy stack placement, with the frame already
+    // at its next size. The origin-adoption configure is outstanding, not a synchronous settle.
+    const RectF cell(10, 30, 320, 260);
+    window->performMoveResize(cell, Window::MoveResizeMode::MoveResize,
+                              Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::StackPlacement,
+                                                            true,
+                                                            0,
+                                                            {.ownership = {0, 0}}});
+    QTRY_VERIFY(!configured.isEmpty());
+    toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(320, 260), Qt::blue);
+    QVERIFY(Test::waylandSync());
+
+    const quint32 stackedSerial = configured.last().at(0).toUInt();
+    const QVariantMap entry{{QStringLiteral("id"), window->internalId().toString()}, {QStringLiteral("frame"), QVariant::fromValue(cell)}};
+    QVariantMap applied;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, applied),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, {entry}), Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    const auto revision = applied.value(QStringLiteral("revision")).toULongLong();
+    QCOMPARE(applied.value(QStringLiteral("result")), int(TransientTileController::Result::Accepted));
+    QVERIFY(revision > 0);
+    int state = -1;
+    QVERIFY(QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, state), Q_ARG(qulonglong, revision)));
+    QCOMPARE(state, 0);
+    QTRY_VERIFY(configured.last().at(0).toUInt() > stackedSerial);
+    toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(440, 260), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, state), Q_ARG(qulonglong, revision)));
+    QCOMPARE(state, 2);
+    QCOMPARE(mismatches.size(), 1);
+    QCOMPARE(mismatches.first().at(0).toULongLong(), revision);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutPendingSameGenerationConfigure()
+{
+    using Result = TransientTileController::Result;
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+    QSignalSpy settledSpy(facade.api, SIGNAL(workspaceLayoutSettled(qulonglong)));
+    const auto status = [&](qulonglong revision) {
+        int result = -1;
+        if (!QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, result), Q_ARG(qulonglong, revision))) {
+            return -1;
+        }
+        return result;
+    };
+
+    const int beforeConfigure = configured.size();
+    const RectF target(10, 30, 420, 260);
+    const QVariantMap entry{{QStringLiteral("id"), window->internalId().toString()}, {QStringLiteral("frame"), QVariant::fromValue(target)}};
+    QVariantMap applied;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, applied),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, {entry}), Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(applied.value(QStringLiteral("result")), int(Result::Accepted));
+    const auto revision = applied.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(revision > 0);
+    QCOMPARE(status(revision), 0);
+
+    QTRY_VERIFY(configured.size() > beforeConfigure);
+    const quint32 s1 = configured.last().at(0).toUInt();
+
+    const int countBeforeSecond = configured.size();
+    window->setActive(!window->isActive());
+    QTRY_VERIFY(configured.size() > countBeforeSecond);
+    const quint32 s2 = configured.last().at(0).toUInt();
+    QVERIFY(s2 != s1);
+
+    toplevel->xdgSurface()->ack_configure(s1);
+    Test::render(surface.get(), QSize(420, 260), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(mismatches.size(), 0);
+    QCOMPARE(status(revision), 0);
+    QCOMPARE(settledSpy.size(), 0);
+
+    toplevel->xdgSurface()->ack_configure(s2);
+    surface->commit();
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(mismatches.size(), 0);
+    QCOMPARE(status(revision), 1);
+    QCOMPARE(settledSpy.size(), 1);
+    QCOMPARE(settledSpy.first().at(0).toULongLong(), revision);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutFractionalCsdWindowGeometry()
+{
+    using Result = TransientTileController::Result;
+    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1920, 1200), .scale = 4.0 / 3.0}});
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(350, 290), Qt::blue);
+    QVERIFY(window);
+    toplevel->xdgSurface()->set_window_geometry(25, 25, 300, 240);
+    Test::render(surface.get(), QSize(350, 290), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+    QSignalSpy settledSpy(facade.api, SIGNAL(workspaceLayoutSettled(qulonglong)));
+    const auto status = [&](qulonglong revision) {
+        int result = -1;
+        if (!QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, result), Q_ARG(qulonglong, revision))) {
+            return -1;
+        }
+        return result;
+    };
+
+    const int beforeConfigure = configured.size();
+    const QVariantMap entry{{QStringLiteral("id"), window->internalId().toString()},
+                            {QStringLiteral("frame"), QVariant::fromValue(RectF(724, 34, 716, 429))}};
+    QVariantMap applied;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, applied),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, {entry}), Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(applied.value(QStringLiteral("result")), int(Result::Accepted));
+    const auto revision = applied.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(revision > 0);
+    QTRY_VERIFY(configured.size() > beforeConfigure);
+    const quint32 s1 = configured.last().at(0).toUInt();
+
+    toplevel->xdgSurface()->ack_configure(s1);
+    toplevel->xdgSurface()->set_window_geometry(25, 25, 715, 429);
+    Test::render(surface.get(), QSize(765, 479), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(mismatches.size(), 0);
+    QCOMPARE(status(revision), 1);
+    QCOMPARE(settledSpy.size(), 1);
+    QCOMPARE(settledSpy.first().at(0).toULongLong(), revision);
+
+    const int beforeSecond = configured.size();
+    const QVariantMap secondEntry{{QStringLiteral("id"), window->internalId().toString()},
+                                  {QStringLiteral("frame"), QVariant::fromValue(RectF(724, 34, 600, 429))}};
+    QVariantMap applied2;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, applied2),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, {secondEntry}), Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(applied2.value(QStringLiteral("result")), int(Result::Accepted));
+    const auto revision2 = applied2.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(revision2 > revision);
+    QTRY_VERIFY(configured.size() > beforeSecond);
+    const quint32 s2 = configured.last().at(0).toUInt();
+
+    toplevel->xdgSurface()->ack_configure(s2);
+    toplevel->xdgSurface()->set_window_geometry(25, 25, 601, 429);
+    Test::render(surface.get(), QSize(651, 479), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(mismatches.size(), 1);
+    QCOMPARE(status(revision2), 2);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutFractionalMinimum()
+{
+    using Result = TransientTileController::Result;
+    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1200, 900), .scale = 4.0 / 3.0}});
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    toplevel->set_min_size(150, 160);
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 240), Qt::blue);
+    QVERIFY(window);
+    QCOMPARE(window->nextTargetScale(), 4.0 / 3.0);
+    QCOMPARE(window->minSize(), QSizeF(150, 160));
+
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+    auto *output = window->output();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const QSizeF fitted = TransientTileController::workspaceLayoutMinimum(window);
+    QCOMPARE(fitted, QSizeF(150, 161.25));
+    QCOMPARE(workspace()->transientTileController()->applyWorkspaceLayout(
+                 output, desktop, {{window->internalId(), RectF(QPointF(10, 10), fitted)}}, false, token),
+             Result::Accepted);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutFractionalRestoreImage()
+{
+    using Result = TransientTileController::Result;
+    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1920, 1200), .scale = 4.0 / 3.0}});
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+
+    auto surfaceSsd = Test::createSurface();
+    auto toplevelSsd = Test::createXdgToplevelSurface(surfaceSsd.get(), Test::CreationSetup::CreateOnly);
+    auto decorationSsd = Test::createXdgToplevelDecorationV1(toplevelSsd.get());
+    decorationSsd->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+    toplevelSsd->set_min_size(150, 160);
+    QSignalSpy ssdConfigured(toplevelSsd->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy ssdToplevelConfigured(toplevelSsd.get(), &Test::XdgToplevel::configureRequested);
+    surfaceSsd->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(ssdConfigured.wait());
+    toplevelSsd->xdgSurface()->ack_configure(ssdConfigured.last().at(0).toUInt());
+    auto *ssd = Test::renderAndWaitForShown(surfaceSsd.get(), QSize(354, 380), Qt::blue);
+    QVERIFY(ssd);
+    QVERIFY(ssd->isDecorated());
+
+    auto surfaceCsd = Test::createSurface();
+    auto toplevelCsd = Test::createXdgToplevelSurface(surfaceCsd.get());
+    QSignalSpy csdConfigured(toplevelCsd->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy csdToplevelConfigured(toplevelCsd.get(), &Test::XdgToplevel::configureRequested);
+    auto *csd = Test::renderAndWaitForShown(surfaceCsd.get(), QSize(350, 290), Qt::red);
+    QVERIFY(csd);
+    toplevelCsd->xdgSurface()->set_window_geometry(25, 25, 300, 240);
+    Test::render(surfaceCsd.get(), QSize(350, 290), Qt::red);
+    QVERIFY(Test::waylandSync());
+
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+    const auto status = [&](qulonglong revision) {
+        int result = -1;
+        if (!QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, result), Q_ARG(qulonglong, revision))) {
+            return -1;
+        }
+        return result;
+    };
+    const auto entry = [](Window *window, const RectF &frame) {
+        return QVariantMap{{QStringLiteral("id"), window->internalId().toString()},
+                           {QStringLiteral("frame"), QVariant::fromValue(frame)}};
+    };
+
+    const int ssdBeforeTile = ssdConfigured.size();
+    const int csdBeforeTile = csdConfigured.size();
+    const QVariantList tileEntries{entry(ssd, RectF(724, 34, 716, 429)), entry(csd, RectF(0, 34, 716, 429))};
+    QVariantMap tiled;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, tiled),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, tileEntries),
+                              Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(tiled.value(QStringLiteral("result")), int(Result::Accepted));
+    QTRY_VERIFY(ssdConfigured.size() > ssdBeforeTile && csdConfigured.size() > csdBeforeTile);
+    const QSize ssdTileClient = ssdToplevelConfigured.last().at(0).toSize();
+    const QSize csdTileClient = csdToplevelConfigured.last().at(0).toSize();
+    toplevelSsd->xdgSurface()->ack_configure(ssdConfigured.last().at(0).toUInt());
+    Test::render(surfaceSsd.get(), ssdTileClient, Qt::blue);
+    toplevelCsd->xdgSurface()->ack_configure(csdConfigured.last().at(0).toUInt());
+    toplevelCsd->xdgSurface()->set_window_geometry(25, 25, csdTileClient.width(), csdTileClient.height());
+    Test::render(surfaceCsd.get(), csdTileClient + QSize(50, 50), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(status(tiled.value(QStringLiteral("revision")).toULongLong()), 1);
+
+    // Case 1: remembered integer frame (355x429 -> 354.75x429 at 4/3) and committed GTK4 CSD frame
+    // (715.5x429 -> 716.25x429 at 4/3) must project via transientFloatingImage() and settle cleanly.
+    const int ssdBeforeRestore = ssdConfigured.size();
+    const int csdBeforeRestore = csdConfigured.size();
+    const QVariantList restoreEntries{entry(ssd, RectF(100, 40, 355, 429)), entry(csd, RectF(724, 34, 715.5, 429))};
+    QVariantMap restored;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, restored),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, restoreEntries),
+                              Q_ARG(bool, true), Q_ARG(QString, token.toString()));
+    QCOMPARE(restored.value(QStringLiteral("result")), int(Result::Accepted));
+    const auto restoreRevision = restored.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(restoreRevision > 0);
+    QTRY_VERIFY(ssdConfigured.size() > ssdBeforeRestore && csdConfigured.size() > csdBeforeRestore);
+    const QSize ssdRestoreClient = ssdToplevelConfigured.last().at(0).toSize();
+    const QSize csdRestoreClient = csdToplevelConfigured.last().at(0).toSize();
+    toplevelSsd->xdgSurface()->ack_configure(ssdConfigured.last().at(0).toUInt());
+    Test::render(surfaceSsd.get(), ssdRestoreClient, Qt::blue);
+    toplevelCsd->xdgSurface()->ack_configure(csdConfigured.last().at(0).toUInt());
+    toplevelCsd->xdgSurface()->set_window_geometry(25, 25, csdRestoreClient.width(), csdRestoreClient.height());
+    Test::render(surfaceCsd.get(), csdRestoreClient + QSize(50, 50), Qt::red);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(mismatches.size(), 0);
+    QCOMPARE(status(restoreRevision), 1);
+
+    // Case 2: restoring below minSize must still be refused as InvalidGeometry.
+    QVariantMap retile;
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, retile),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, {entry(ssd, RectF(724, 34, 716, 429))}),
+                              Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(retile.value(QStringLiteral("result")), int(Result::Accepted));
+    QCOMPARE(workspace()->transientTileController()->applyWorkspaceLayout(
+                 output, desktop, {{ssd->internalId(), RectF(100, 40, 100, 100)}}, true, token),
+             Result::InvalidGeometry);
+}
+
+void TestXdgShellWindow::testWorkspaceLayoutFractionalBoundaryRestore()
+{
+    using Result = TransientTileController::Result;
+    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1920, 1200), .scale = 4.0 / 3.0}});
+    TilingFacade facade;
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QSignalSpy mismatches(facade.api, SIGNAL(workspaceLayoutMismatch(qulonglong,QRectF)));
+    const auto status = [&](qulonglong revision) {
+        int result = -1;
+        if (!QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, result), Q_ARG(qulonglong, revision))) {
+            return -1;
+        }
+        return result;
+    };
+    const auto entry = [](Window *w, const RectF &frame) {
+        return QVariantMap{{QStringLiteral("id"), w->internalId().toString()},
+                           {QStringLiteral("frame"), QVariant::fromValue(frame)}};
+    };
+    const auto applyAndAck = [&](Window *w, const RectF &frame, bool restore,
+                                 KWayland::Client::Surface *surface, Test::XdgToplevel *toplevel,
+                                 QSignalSpy &configured, QSignalSpy &toplevelConfigured,
+                                 const QSize &expectedClient = QSize()) {
+        const int before = configured.size();
+        const QVariantList entries{entry(w, frame)};
+        QVariantMap reply;
+        QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, reply),
+                                  Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                  Q_ARG(QVariantList, entries),
+                                  Q_ARG(bool, restore), Q_ARG(QString, token.toString()));
+        QCOMPARE(reply.value(QStringLiteral("result")), int(Result::Accepted));
+        const auto revision = reply.value(QStringLiteral("revision")).toULongLong();
+        QVERIFY(revision > 0);
+        QTRY_VERIFY(configured.size() > before);
+        const QSize clientSize = toplevelConfigured.last().at(0).toSize();
+        if (expectedClient.isValid()) {
+            QCOMPARE(clientSize, expectedClient);
+        }
+        toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+        Test::render(surface, clientSize, Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(mismatches.size(), 0);
+        QCOMPARE(status(revision), 1);
+    };
+
+    // Case 1 (minSize snapped down at 4/3, matching org.kde.akregator): 817 -> 816.75.
+    {
+        auto surface = Test::createSurface();
+        auto toplevel = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+        auto decoration = Test::createXdgToplevelDecorationV1(toplevel.get());
+        decoration->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+        toplevel->set_min_size(817, 220);
+        QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+        QSignalSpy toplevelConfigured(toplevel.get(), &Test::XdgToplevel::configureRequested);
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(configured.wait());
+        toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(817, 480), Qt::blue);
+        QVERIFY(window);
+        QVERIFY(window->isDecorated());
+        QCOMPARE(window->minSize(), QSizeF(817, 220));
+        const RectF origFrame = window->frameGeometry();
+        QCOMPARE(origFrame.width(), 816.75);
+
+        const RectF tileFrame(0, 34, 818.25, 866);
+        applyAndAck(window, tileFrame, false, surface.get(), toplevel.get(), configured, toplevelConfigured);
+
+        // Case 1a: restoring live committed 816.75-wide frame settles cleanly without mismatch.
+        applyAndAck(window, origFrame, true, surface.get(), toplevel.get(), configured, toplevelConfigured, QSize(817, 480));
+        QCOMPARE(window->frameGeometry(), origFrame);
+
+        // Case 1b: restoring remembered integer width 817 also projects to origFrame (816.75) and settles.
+        applyAndAck(window, tileFrame, false, surface.get(), toplevel.get(), configured, toplevelConfigured);
+        const RectF rememberedFrame(origFrame.topLeft(), QSizeF(817, origFrame.height()));
+        applyAndAck(window, rememberedFrame, true, surface.get(), toplevel.get(), configured, toplevelConfigured, QSize(817, 480));
+        QCOMPARE(window->frameGeometry(), origFrame);
+
+        // Case 1c: negative control below minSize (width 816) must still be refused as InvalidGeometry.
+        applyAndAck(window, tileFrame, false, surface.get(), toplevel.get(), configured, toplevelConfigured);
+        QCOMPARE(workspace()->transientTileController()->applyWorkspaceLayout(
+                     output, desktop, {{window->internalId(), RectF(origFrame.topLeft(), QSizeF(816, origFrame.height()))}}, true, token),
+                 Result::InvalidGeometry);
+
+        decoration.reset();
+        toplevel.reset();
+        surface.reset();
+        QVERIFY(Test::waitForWindowClosed(window));
+    }
+
+    // Case 2 (dual maxSize snapped up at 4/3): 818 -> 818.25.
+    {
+        auto surface = Test::createSurface();
+        auto toplevel = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+        auto decoration = Test::createXdgToplevelDecorationV1(toplevel.get());
+        decoration->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+        toplevel->set_min_size(200, 200);
+        toplevel->set_max_size(818, 600);
+        QSignalSpy configured(toplevel->xdgSurface(), &Test::XdgSurface::configureRequested);
+        QSignalSpy toplevelConfigured(toplevel.get(), &Test::XdgToplevel::configureRequested);
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(configured.wait());
+        toplevel->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(818, 480), Qt::blue);
+        QVERIFY(window);
+        QVERIFY(window->isDecorated());
+        QCOMPARE(window->maxSize(), QSizeF(818, 600));
+        const RectF maxOrigFrame = window->frameGeometry();
+        QCOMPARE(maxOrigFrame.width(), 818.25);
+
+        const RectF tileFrame(0, 34, 600, 530);
+        applyAndAck(window, tileFrame, false, surface.get(), toplevel.get(), configured, toplevelConfigured);
+
+        // Case 2a: restoring live committed 818.25-wide frame settles cleanly without mismatch.
+        applyAndAck(window, maxOrigFrame, true, surface.get(), toplevel.get(), configured, toplevelConfigured, QSize(818, 480));
+        QCOMPARE(window->frameGeometry(), maxOrigFrame);
+
+        // Case 2b: negative control above maxSize (width 819) must still be refused as InvalidGeometry.
+        applyAndAck(window, tileFrame, false, surface.get(), toplevel.get(), configured, toplevelConfigured);
+        QCOMPARE(workspace()->transientTileController()->applyWorkspaceLayout(
+                     output, desktop, {{window->internalId(), RectF(maxOrigFrame.topLeft(), QSizeF(819, maxOrigFrame.height()))}}, true, token),
+                 Result::InvalidGeometry);
+    }
 }
 
 void TestXdgShellWindow::testLayoutTransitionPaintsTimedCommit()
