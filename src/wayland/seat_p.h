@@ -105,7 +105,7 @@ public:
     Pointer globalPointer;
     void updatePointerButtonSerial(quint32 button, quint32 serial);
     void updatePointerButtonState(quint32 button, Pointer::State state);
-    std::optional<QPointF> updatePointerPosition(const QPointF &pos);
+    std::optional<QPointF> updatePointerPosition(const QPointF &pos, bool reproject = false);
     void updatePointerFocus();
 
     // Keyboard related members

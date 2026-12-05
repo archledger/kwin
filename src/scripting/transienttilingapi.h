@@ -100,6 +100,9 @@ public:
      * Moves a stack member without saving the automatic cell as its floating placement.
      * The active tree generation and its provider must match. Returns the controller result.
      */
+    Q_INVOKABLE bool enableLayoutTransitions(int generation, const QString &providerToken);
+    Q_INVOKABLE bool restoreLayoutMasterWindow(int generation, Window *window, const QString &providerToken);
+    Q_INVOKABLE bool restoreLayoutStackWindow(int generation, Window *window, const QRectF &frame, const QString &providerToken);
     Q_INVOKABLE int placeStackWindow(int generation, Window *window, const QRectF &cell,
                                      const QString &providerToken);
 

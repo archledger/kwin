@@ -63,6 +63,10 @@ public:
     Result admit(quint64 generation, Window *window, TransientPlacementWriter *writer, const QUuid &provider,
                  const QString &key, quint64 providerRevision, quint64 mapRevision);
     Result placeStackWindow(quint64 generation, Window *window, const RectF &cell, const QUuid &provider);
+    bool enableLayoutTransitions(quint64 generation, const QUuid &provider);
+    bool layoutTransitionTreeIsCurrent(quint64 generation) const;
+    bool restoreLayoutMasterWindow(quint64 generation, Window *window, const QUuid &provider);
+    bool restoreLayoutStackWindow(quint64 generation, Window *window, const RectF &frame, const QUuid &provider);
 
     quint64 generation() const;
     Tile *rootTile() const;
@@ -106,6 +110,7 @@ private:
     quint64 m_ownershipGeneration = 0;
     bool m_membershipPublished = false;
     quint64 m_generation = 0;
+    QUuid m_layoutTransitionProvider;
     bool m_mutating = false;
     bool m_shuttingDown = false;
 };
