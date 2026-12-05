@@ -10,6 +10,7 @@
 
 #include "core/output.h"
 #include "pointer_input.h"
+#include "tiles/quicktile.h"
 #include "tiles/tile.h"
 #include "tiles/tilemanager.h"
 #include "wayland_server.h"
@@ -47,6 +48,7 @@
 #endif
 
 #include <QAbstractItemModelTester>
+#include <cmath>
 
 Q_DECLARE_METATYPE(KWin::QuickTileMode)
 Q_DECLARE_METATYPE(KWin::MaximizeMode)
@@ -294,45 +296,17 @@ void TilesTest::cleanup()
 void TilesTest::transientPublicMutations_data()
 {
     QTest::addColumn<int>("operation");
-    QTest::newRow("relative-property") << 0;
+    QTest::newRow("relative-geometry") << 0;
     QTest::newRow("padding-property") << 1;
-    QTest::newRow("minimum-property") << 2;
+    QTest::newRow("layout-direction") << 2;
     QTest::newRow("quick-mode") << 3;
-    QTest::newRow("absolute-geometry") << 4;
-    QTest::newRow("window-geometry") << 5;
-    QTest::newRow("pixel-resize") << 6;
+    QTest::newRow("coverage") << 4;
+    QTest::newRow("arrange") << 5;
+    QTest::newRow("edge-resize") << 6;
     QTest::newRow("gravity-resize") << 7;
     QTest::newRow("create-child") << 8;
-    QTest::newRow("destroy-child") << 9;
-}
-
-namespace
-{
-
-// Plasma/6.8 resizes toward an absolute root point while master resizes by a
-// delta vector; a transient tile refuses both, which is what the row below pins.
-// Dispatch on the available overload; each spelling is only instantiated in
-// builds that provide it.
-template<typename TileType, typename = void>
-struct ResizeFromGravityTakesDelta : std::false_type
-{
-};
-
-template<typename TileType>
-struct ResizeFromGravityTakesDelta<TileType, std::void_t<decltype(std::declval<TileType *>()->resizeFromGravity(Gravity::BottomRight, std::declval<QPointF>()))>> : std::true_type
-{
-};
-
-template<bool TakesDelta, typename TileType>
-void resizeFromPublicGravity(TileType *tile)
-{
-    if constexpr (TakesDelta) {
-        tile->resizeFromGravity(Gravity::BottomRight, QPointF(900, 700));
-    } else {
-        tile->resizeFromGravity(Gravity::BottomRight, 900, 700);
-    }
-}
-
+    QTest::newRow("remove") << 9;
+    QTest::newRow("split") << 10;
 }
 
 void TilesTest::transientPublicMutations()
@@ -346,67 +320,73 @@ void TilesTest::transientPublicMutations()
     QVERIFY(!tile->supportsResizeGravity(Gravity::BottomRight));
     const auto geometry = tile->relativeGeometry();
     const auto padding = tile->padding();
-    const auto minimum = tile->minimumSize();
+    const auto direction = tile->layoutDirection();
     const auto mode = tile->quickTileMode();
+    const auto coverage = tile->coverage();
     QCOMPARE(mode, QuickTileMode(QuickTileFlag::Custom));
     QSignalSpy geometryChanged(tile, &Tile::relativeGeometryChanged);
     QSignalSpy absoluteChanged(tile, &Tile::absoluteGeometryChanged);
     QSignalSpy windowGeometryChanged(tile, &Tile::windowGeometryChanged);
     QSignalSpy paddingChanged(tile, &Tile::paddingChanged);
-    QSignalSpy minimumChanged(tile, &Tile::minimumSizeChanged);
+    QSignalSpy directionChanged(tile, &Tile::layoutDirectionChanged);
+    QSignalSpy layoutModified(root.get(), &Tile::layoutModified);
     QSignalSpy childrenChanged(tile, &Tile::childTilesChanged);
     QSignalSpy rootChildrenChanged(root.get(), &Tile::childTilesChanged);
-    QSignalSpy layoutChanged(tile, &Tile::isLayoutChanged);
     switch (operation) {
     case 0:
-        QVERIFY(tile->setProperty("relativeGeometry", QVariant::fromValue(RectF(0.2, 0.2, 0.5, 0.5))));
+        tile->setRelativeGeometry(RectF(0.2, 0.2, 0.5, 0.5));
         break;
     case 1:
         QVERIFY(tile->setProperty("padding", 24.0));
         break;
     case 2:
-        QVERIFY(tile->setProperty("minimumSize", QSizeF(0.6, 0.6)));
+        tile->setLayoutDirection(Tile::LayoutDirection::Vertical);
         break;
     case 3:
         tile->setQuickTileMode(QuickTileFlag::Right);
         break;
     case 4:
-        tile->setGeometryFromAbsolute(RectF(10, 20, 600, 500));
+        tile->setCoverage(QSizeF(0.6, 0.6));
         break;
     case 5:
-        tile->setGeometryFromWindow(RectF(10, 20, 600, 500));
+        root->arrange();
         break;
     case 6:
-        tile->resizeByPixels(100, Qt::RightEdge);
+        tile->resizeBy(100, Qt::RightEdge);
         break;
     case 7:
-        resizeFromPublicGravity<ResizeFromGravityTakesDelta<TransientTestTile>::value>(tile);
+        tile->resizeBy(QPointF(10, 10), Gravity::BottomRight);
         break;
     case 8: {
-        std::unique_ptr<TransientTestTile> created(tile->createChildAt<TransientTestTile>(RectF(0.1, 0.1, 0.2, 0.2), 0));
-        QVERIFY(!created);
+        QVERIFY(!tile->createChildAt(0));
+        QVERIFY(!tile->createChildAt(RectF(0.1, 0.1, 0.2, 0.2), Tile::LayoutDirection::Horizontal, 0));
         break;
     }
     case 9: {
         QPointer<TransientTestTile> guard(tile);
-        root->destroyChild(tile);
+        tile->remove();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QVERIFY(guard);
         break;
     }
+    case 10:
+        QVERIFY(tile->split(Tile::LayoutDirection::Vertical).isEmpty());
+        break;
     }
     QCOMPARE(tile->relativeGeometry(), geometry);
     QCOMPARE(tile->padding(), padding);
-    QCOMPARE(tile->minimumSize(), minimum);
+    QCOMPARE(tile->layoutDirection(), direction);
     QCOMPARE(tile->quickTileMode(), mode);
+    QCOMPARE(tile->coverage(), coverage);
     QCOMPARE(tile->childCount(), 0);
     QCOMPARE(geometryChanged.count(), 0);
     QCOMPARE(absoluteChanged.count(), 0);
     QCOMPARE(windowGeometryChanged.count(), 0);
     QCOMPARE(paddingChanged.count(), 0);
-    QCOMPARE(minimumChanged.count(), 0);
+    QCOMPARE(directionChanged.count(), 0);
+    QCOMPARE(layoutModified.count(), 0);
     QCOMPARE(childrenChanged.count(), 0);
     QCOMPARE(rootChildrenChanged.count(), 0);
-    QCOMPARE(layoutChanged.count(), 0);
 }
 
 void TilesTest::transientRefusesDirectManagement()
@@ -1047,24 +1027,6 @@ Window *showSettledXdgWindow(std::unique_ptr<KWayland::Client::Surface> &surface
     return Test::waylandSync() ? window : nullptr;
 }
 
-XdgToplevelInterface::States tiledStates(Qt::Edges anchors)
-{
-    XdgToplevelInterface::States states;
-    if (anchors & Qt::LeftEdge) {
-        states |= XdgToplevelInterface::State::TiledLeft;
-    }
-    if (anchors & Qt::RightEdge) {
-        states |= XdgToplevelInterface::State::TiledRight;
-    }
-    if (anchors & Qt::TopEdge) {
-        states |= XdgToplevelInterface::State::TiledTop;
-    }
-    if (anchors & Qt::BottomEdge) {
-        states |= XdgToplevelInterface::State::TiledBottom;
-    }
-    return states;
-}
-
 constexpr XdgToplevelInterface::States allTiledStates = XdgToplevelInterface::State::TiledLeft | XdgToplevelInterface::State::TiledRight
     | XdgToplevelInterface::State::TiledTop | XdgToplevelInterface::State::TiledBottom;
 
@@ -1325,7 +1287,7 @@ void TilesTest::requestTileForAssignment()
             break;
         case 20:
             // The destination deleted synchronously by its parent.
-            m_rootTile->destroyChild(first);
+            delete first;
             break;
         case 21:
             incoming = false;
@@ -1438,7 +1400,7 @@ void TilesTest::requestTileForAssignment()
         QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(first->windowGeometry()));
         QCOMPARE(requestedGeometry.count(), 1);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 11:
     case 14:
@@ -1452,7 +1414,7 @@ void TilesTest::requestTileForAssignment()
         QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(first->windowGeometry()));
         QCOMPARE(requestedGeometry.count(), 2);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 12:
         QCOMPARE(result.outcome, Outcome::AppliedCurrent);
@@ -1482,7 +1444,7 @@ void TilesTest::requestTileForAssignment()
         QCOMPARE(window->requestedTile(), second);
         QCOMPARE(requestedTileChanged.count(), 1);
         QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(second->windowGeometry()));
-        QCOMPARE(tiled, tiledStates(second->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 17:
         // The nested public untiling inside the outer's own notification.
@@ -1500,7 +1462,7 @@ void TilesTest::requestTileForAssignment()
         QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
         QCOMPARE(window->requestedTile(), first);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         // The request wrote its rectangle before the boundary stopped it: nothing rolls back, the
         // committed frame is still the maximized one, and only the normalization's request notified.
         QCOMPARE(requestedGeometry.count(), 1);
@@ -1544,7 +1506,7 @@ void TilesTest::requestTileForAssignment()
         QVERIFY(!result.checkpoint);
         QCOMPARE(window->requestedTile(), first);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 24:
         // The notification's own callback changed only the restore: the association stands, the
@@ -1839,7 +1801,7 @@ void TilesTest::publicRequestTileBoundary()
             if (!intervened) {
                 intervened = true;
                 if (scenario == 4) {
-                    m_rootTile->destroyChild(first);
+                    delete first;
                 } else {
                     QVERIFY(!second->unmanage(window));
                 }
@@ -1868,7 +1830,7 @@ void TilesTest::publicRequestTileBoundary()
         QVERIFY(intervened);
         QCOMPARE(window->requestedTile(), second);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(second->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(second->windowGeometry()));
         break;
     case 4:
@@ -2061,7 +2023,7 @@ void TilesTest::manageForAssignment()
         // (row 11) or by both (row 12); the other child is destroyed during the first one's
         // removal notification. Row 12 keeps the window's centre inside the first child, so the
         // destructor's legacy re-homing of its evacuated member picks that child deterministically.
-        static_cast<CustomTile *>(second)->split(CustomTile::LayoutDirection::Vertical);
+        static_cast<Tile *>(second)->split(Tile::LayoutDirection::Vertical);
         QCOMPARE(second->childCount(), 2);
         childA = second->childTile(0);
         childB = second->childTile(1);
@@ -2103,11 +2065,11 @@ void TilesTest::manageForAssignment()
         switch (scenario) {
         case 9:
         case 10:
-            m_rootTile->destroyChild(first);
+            delete first;
             break;
         case 11:
         case 12:
-            second->destroyChild(childB);
+            delete childB;
             break;
         case 13:
             VirtualDesktopManager::self()->setCurrent(2);
@@ -2116,7 +2078,7 @@ void TilesTest::manageForAssignment()
             window->setDesktops({inactiveDesktop});
             break;
         case 15:
-            static_cast<CustomTile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
+            static_cast<Tile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
             break;
         case 16:
             QVERIFY(second->manage(window));
@@ -2130,7 +2092,7 @@ void TilesTest::manageForAssignment()
             VirtualDesktopManager::self()->setCurrent(2);
             break;
         case 23:
-            static_cast<CustomTile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
+            static_cast<Tile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
             break;
         case 24:
             incoming = false;
@@ -2211,7 +2173,7 @@ void TilesTest::manageForAssignment()
         QCOMPARE(window->requestedTile(), first);
         QCOMPARE(requestedTileChanged.count(), 1);
         QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(first->windowGeometry()));
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 6:
         QCOMPARE(result.outcome, Outcome::AppliedCurrent);
@@ -2220,7 +2182,7 @@ void TilesTest::manageForAssignment()
         QCOMPARE(window->m_tileMembershipChange, membershipBefore + 1);
         QCOMPARE(window->requestedTile(), first);
         QCOMPARE(requestedTileChanged.count(), 1);
-        QCOMPARE(tiled, tiledStates(first->anchors()));
+        QCOMPARE(tiled, allTiledStates);
         break;
     case 7:
         // Inactive desktop, evacuated: the null association is an operation-owned no-op.
@@ -2636,11 +2598,11 @@ void TilesTest::publicTileEntryPoints()
                 // A membership-only no-op inside the release: the preparation is stale.
                 QVERIFY(!second->unmanage(window));
             } else if (scenario == 8) {
-                m_rootTile->destroyChild(first);
+                delete first;
             } else if (scenario == 9) {
                 // The destination's geometry changed inside the release without touching the
                 // window's counters: the public operation's context is stale.
-                static_cast<CustomTile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
+                static_cast<Tile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
             }
         });
     }
@@ -2924,7 +2886,7 @@ void TilesTest::setTileCompatibility()
             if (scenario == 6) {
                 // The destination's geometry changed inside the release, without touching the
                 // window's counters: the setter's captured context is stale.
-                static_cast<CustomTile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
+                static_cast<Tile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
             } else if (scenario == 16) {
                 // The release installs the very destination (through the legacy path, the owner
                 // still restoring), changes its geometry and leaves a marker: the release's verdict
@@ -2934,12 +2896,12 @@ void TilesTest::setTileCompatibility()
                 // the ingress's entry instead.)
                 QVERIFY(first->manage(window));
                 QCOMPARE(window->requestedTile(), first);
-                static_cast<CustomTile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
+                static_cast<Tile *>(first)->setRelativeGeometry(RectF(0, 0, 0.3, 1));
                 window->m_requestedTransientTileGeneration = 5;
             } else if (scenario == 13) {
                 QVERIFY(!second->unmanage(window));
             } else {
-                m_rootTile->destroyChild(first);
+                delete first;
             }
         }));
     } else if (scenario == 8) {
@@ -4689,13 +4651,12 @@ void TilesTest::transientChildDestruction()
         nativeRoot->attachForTest(child);
     }
     QSignalSpy childrenChanged(root, &Tile::childTilesChanged);
-    QSignalSpy layoutChanged(root, &Tile::isLayoutChanged);
-    root->destroyChild(child);
+    child->remove();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     if (transientParent || transientChild) {
         QVERIFY(child);
         QCOMPARE(root->childTiles(), QList<Tile *>{child});
         QCOMPARE(childrenChanged.count(), 0);
-        QCOMPARE(layoutChanged.count(), 0);
     } else {
         QVERIFY(!child);
         QCOMPARE(root->childCount(), 0);
@@ -4710,7 +4671,7 @@ void TilesTest::transientControllerGeometry()
     auto desktop = m_rootTile->desktop();
     const RectF original(0.1, 0.1, 0.4, 0.4);
     const auto manualChildren = m_rootTile->childTiles();
-    QSignalSpy manualChanged(m_rootTile, &CustomTile::layoutModified);
+    QSignalSpy manualChanged(m_rootTile, &Tile::layoutModified);
     QCOMPARE(controller.createTree(m_tileManager, desktop, original), Result::Accepted);
     const quint64 generation = controller.generation();
     QVERIFY(generation != 0);
@@ -4734,7 +4695,7 @@ void TilesTest::transientControllerGeometry()
     QCOMPARE(relative.count(), 1);
     QCOMPARE(absolute.count(), 1);
     QCOMPARE(geometry.count(), 1);
-    QVERIFY(tile->setProperty("relativeGeometry", QVariant::fromValue(original)));
+    tile->setRelativeGeometry(original);
     QCOMPARE(tile->relativeGeometry(), next);
     QCOMPARE(m_rootTile->childTiles(), manualChildren);
     QCOMPARE(manualChanged.count(), 0);
@@ -6036,8 +5997,7 @@ void TilesTest::requestedGeometryChangedAfterX11Tile()
 void TilesTest::leafGeometry_data()
 {
     // Exact cell and window frames from a stored relative rectangle, with the default 4 px padding:
-    // position and size each rounded on their own (an off-grid rectangle shows it: rounding the
-    // edges, or QRectF::toRect(), gives a different width), full padding at an edge with
+    // edges interpolated in floating point via std::lerp, full padding at an edge with
     // left()/top() == 0 or right()/bottom() >= 1, half padding elsewhere, and the cell clipped
     // to the output, not to the work area: with a 50 px exclusive left panel the cell is laid
     // out in the work area but may still reach under the panel.
@@ -6047,19 +6007,30 @@ void TilesTest::leafGeometry_data()
     QTest::addColumn<RectF>("absolute");
     QTest::addColumn<RectF>("window");
 
+    const auto lerpRect = [](const RectF &area, const RectF &rel) {
+        return RectF(QPointF(std::lerp(area.left(), area.right(), rel.left()),
+                             std::lerp(area.top(), area.bottom(), rel.top())),
+                     QPointF(std::lerp(area.left(), area.right(), rel.right()),
+                             std::lerp(area.top(), area.bottom(), rel.bottom())));
+    };
+    const RectF offGrid(0.1004, 0.2502, 0.4004, 0.5003);
+    const RectF offGridAbs0 = lerpRect(RectF(0, 0, 1280, 1024), offGrid);
+    const RectF offGridAbs1 = lerpRect(RectF(1280, 0, 1280, 1024), offGrid);
+    const RectF offGridPanelAbs = lerpRect(RectF(50, 0, 1230, 1024), offGrid);
+
     QTest::newRow("x 0, half width") << 0 << false << RectF(0, 0, 0.5, 1) << RectF(0, 0, 640, 1024) << RectF(4, 4, 634, 1016);
     QTest::newRow("x 0.5, half width, right edge 1.0") << 0 << false << RectF(0.5, 0, 0.5, 1) << RectF(640, 0, 640, 1024) << RectF(642, 4, 634, 1016);
-    QTest::newRow("x 0.5, short of the right edge") << 0 << false << RectF(0.5, 0, 0.49, 1) << RectF(640, 0, 627, 1024) << RectF(642, 4, 623, 1016);
+    QTest::newRow("x 0.5, short of the right edge") << 0 << false << RectF(0.5, 0, 0.49, 1) << RectF(QPointF(640, 0), QPointF(1267.2, 1024)) << RectF(QPointF(642, 4), QPointF(1265.2, 1020));
     QTest::newRow("x 0, full width") << 0 << false << RectF(0, 0, 1, 1) << RectF(0, 0, 1280, 1024) << RectF(4, 4, 1272, 1016);
     QTest::newRow("x 0.5, full width, clipped right") << 0 << false << RectF(0.5, 0, 1, 1) << RectF(640, 0, 1280, 1024) << RectF(642, 4, 634, 1016);
     QTest::newRow("x -0.25, clipped left") << 0 << false << RectF(-0.25, 0, 0.5, 1) << RectF(-320, 0, 640, 1024) << RectF(4, 4, 314, 1016);
-    QTest::newRow("off-grid") << 0 << false << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(129, 256, 513, 512) << RectF(131, 258, 509, 508);
+    QTest::newRow("off-grid") << 0 << false << offGrid << offGridAbs0 << RectF(offGridAbs0 - QMarginsF(2, 2, 2, 2));
     QTest::newRow("second output, x 0.5, half width") << 1 << false << RectF(0.5, 0, 0.5, 1) << RectF(1920, 0, 640, 1024) << RectF(1922, 4, 634, 1016);
-    QTest::newRow("second output, off-grid") << 1 << false << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(1409, 256, 513, 512) << RectF(1411, 258, 509, 508);
+    QTest::newRow("second output, off-grid") << 1 << false << offGrid << offGridAbs1 << RectF(offGridAbs1 - QMarginsF(2, 2, 2, 2));
     QTest::newRow("panel, x 0, half width") << 0 << true << RectF(0, 0, 0.5, 1) << RectF(50, 0, 615, 1024) << RectF(54, 4, 609, 1016);
     QTest::newRow("panel, x 0.5, half width, right edge 1.0") << 0 << true << RectF(0.5, 0, 0.5, 1) << RectF(665, 0, 615, 1024) << RectF(667, 4, 609, 1016);
     QTest::newRow("panel, x 0, full width") << 0 << true << RectF(0, 0, 1, 1) << RectF(50, 0, 1230, 1024) << RectF(54, 4, 1222, 1016);
-    QTest::newRow("panel, off-grid") << 0 << true << RectF(0.1004, 0.2502, 0.4004, 0.5003) << RectF(173, 256, 492, 512) << RectF(175, 258, 488, 508);
+    QTest::newRow("panel, off-grid") << 0 << true << offGrid << offGridPanelAbs << RectF(offGridPanelAbs - QMarginsF(2, 2, 2, 2));
     QTest::newRow("panel, x -0.1, clipped to the output") << 0 << true << RectF(-0.1, 0, 0.5, 1) << RectF(-73, 0, 615, 1024) << RectF(4, 4, 536, 1016);
 }
 

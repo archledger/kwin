@@ -30,7 +30,8 @@
 #include "scripting/scripting.h"
 #include "scripting/transienttilingapi.h"
 #include "scripting/workspace_wrapper.h"
-#include "tiles/customtile.h"
+#include "tiles/quicktile.h"
+#include "tiles/tile.h"
 #include "tiles/tilemanager.h"
 #include "tiles/transientplacementwriter.h"
 #include "tiles/transienttilecontroller.h"
@@ -55,6 +56,8 @@
 #include <KWayland/Client/datadevice.h>
 #include <KWayland/Client/datasource.h>
 #include <KWayland/Client/output.h>
+#include <KWayland/Client/pointer.h>
+#include <KWayland/Client/seat.h>
 #include <KWayland/Client/subsurface.h>
 #include <KWayland/Client/surface.h>
 #include <KWayland/Client/touch.h>
@@ -13399,7 +13402,7 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     };
     qInfo().noquote() << describe("before");
     QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
-    QVERIFY2(exactFrame(leaf->windowGeometry(), RectF(4, 4, cellWidth, cellHeight)), frameText(leaf->windowGeometry()).constData());
+    QVERIFY2(exactFrame(leaf->windowGeometry(), RectF(4, 4, cellWidth, std::lerp(0.0, 900.0, relativeHeight) - 6)), frameText(leaf->windowGeometry()).constData());
     QVERIFY2(exactFrame(expected, RectF(4, 4, frameWidth, titleBar == 50 ? 443.75 : 444)), frameText(expected).constData());
     QVERIFY(owns());
     QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
@@ -19018,7 +19021,7 @@ void TestXdgShellWindow::testTransientConfigureProvenance()
     auto tile = std::make_unique<RequestTestTile>(window);
     const auto output = tile->manager()->output()->geometryF();
     tile->setTargetForTest(RectF(output.x(), output.y(), output.width() / 2, output.height()));
-    QVERIFY(tile->anchors() != Qt::Edges());
+    QVERIFY(tile->constrainedEdges() != Qt::Edges());
     const auto target = tile->windowGeometry();
     QPointer<Tile> tileGuard(tile.get());
     QObject owner;

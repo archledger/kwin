@@ -125,6 +125,7 @@ public:
     ~Tile();
 
     VirtualDesktop *desktop() const;
+    TileManager *manager() const;
     bool isActive() const;
     bool isTransient() const;
 
