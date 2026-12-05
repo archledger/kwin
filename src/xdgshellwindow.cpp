@@ -502,7 +502,8 @@ void XdgSurfaceWindow::notifyAcceptedLayoutTransition(const GeometryRequestOrigi
         }
         break;
     case GeometryRequestOrigin::Kind::OwnedGeometry:
-        if (!transientOwnershipIsCurrent(origin.authority.ownership.generation)) {
+        if (!transientOwnershipIsCurrent(origin.authority.ownership.generation)
+            && !transientAdoptionRequestIsCurrent(origin.authority.ownership.generation, origin.geometryGeneration)) {
             return;
         }
         break;

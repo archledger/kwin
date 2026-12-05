@@ -723,7 +723,10 @@ bool TransientTileController::layoutTransitionTreeIsCurrent(quint64 generation) 
 {
     const auto writer = workspace()->placementWriter();
     return generation > 0 && generation == m_generation && m_membershipPublished && !m_shuttingDown
-        && writer && writer->isProviderRegistered(m_layoutTransitionProvider) && admissionCurrent(m_window, generation);
+        && writer && writer->isProviderRegistered(m_layoutTransitionProvider)
+        && m_window && m_window->m_transientOwnership
+        && m_window->m_transientOwnership->provider == m_layoutTransitionProvider
+        && admissionCurrent(m_window, generation);
 }
 
 bool TransientTileController::restoreLayoutMasterWindow(quint64 generation, Window *window, const QUuid &provider)
@@ -735,7 +738,11 @@ bool TransientTileController::restoreLayoutMasterWindow(quint64 generation, Wind
     const auto lifetime = qScopeGuard([window]() {
         window->unref();
     });
-    window->consumeExplicitUntileOrRestore(true);
+    const auto consumed = window->consumeExplicitUntileOrRestore(true);
+    if (consumed == Window::TransientRestoreConsumption::NotOwned
+        || consumed == Window::TransientRestoreConsumption::NoStart) {
+        return false;
+    }
     if (!window->isDeleted()) {
         workspace()->raiseWindow(window);
         if (!window->isDeleted()) {

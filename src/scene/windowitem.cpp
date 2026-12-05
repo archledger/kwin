@@ -6,6 +6,7 @@
 
 #include "scene/windowitem.h"
 #include "core/renderbackend.h"
+#include "decorations/decoratedwindow.h"
 #include "effect/effecthandler.h"
 #include "input.h"
 #include "internalwindow.h"
@@ -28,10 +29,13 @@
 
 #include <KDecoration3/Decoration>
 
+#include <QCoreApplication>
 #include <QEasingCurve>
+#include <QHoverEvent>
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
 
 namespace KWin
 {
@@ -43,6 +47,23 @@ QTransform layoutPaintTransform(const RectF &shown, const RectF &committed)
 {
     return QTransform(shown.width() / committed.width(), 0, 0, shown.height() / committed.height(),
                       shown.x() - committed.x(), shown.y() - committed.y());
+}
+
+SceneView *primaryLayoutView(const WindowItem *item, const Window *window)
+{
+    const LogicalOutput *output = window->output();
+    const Scene *scene = item->scene();
+    if (!output || !scene) {
+        return nullptr;
+    }
+    const auto views = scene->sceneViews();
+    auto relevant = views | std::views::filter([output](SceneView *view) {
+        return view->backendOutput() && view->logicalOutput() == output;
+    });
+    auto it = std::ranges::max_element(relevant, [](SceneView *left, SceneView *right) {
+        return left->refreshRate() < right->refreshRate();
+    });
+    return it == relevant.end() ? nullptr : *it;
 }
 
 // Use the same output acknowledgement as Wayland presentation feedback. Predicted or
@@ -212,16 +233,29 @@ void WindowItem::updateLayoutInput()
     auto *seat = waylandServer()->seat();
     if (auto *target = seat->dragSurface(); target && target->mainSurface() == window->surface()) {
         // The grab began with the displayed mapping. Keep its target when releasing the transform.
-        QMatrix4x4 transformation = window->inputTransformation();
+        QMatrix4x4 transformation;
         transformation.translate(-QVector3D(target->mapToMainSurface(QPointF())));
+        transformation *= window->inputTransformation();
         seat->setDragTarget(nullptr, target, seat->dragPosition(), transformation);
     }
     Q_EMIT window->inputTransformationChanged();
     if (auto pointer = input() ? input()->pointer() : nullptr; window && pointer) {
+        const auto oldDeco = pointer->decoration();
         const bool keepFocus = pointer->focus() == window.data();
         pointer->update();
-        if (window && !window->isDeleted() && keepFocus && pointer->focus() == window.data()) {
-            seat->refreshPointerPosition();
+        if (window && !window->isDeleted()) {
+            if (keepFocus && pointer->focus() == window.data()) {
+                seat->refreshPointerPosition();
+            }
+            if (oldDeco && oldDeco == pointer->decoration() && oldDeco->window() == window.data()
+                && !window->isInteractiveMove() && !window->isInteractiveResize() && !pointer->areButtonsPressed()) {
+                const QPointF localPos = window->mapToFrame(pointer->pos());
+                QHoverEvent event(QEvent::HoverMove, localPos, localPos);
+                QCoreApplication::instance()->sendEvent(oldDeco->decoration(), &event);
+                if (window && !window->isDeleted()) {
+                    window->processDecorationMove(localPos, pointer->pos());
+                }
+            }
         }
     }
 }
@@ -240,7 +274,7 @@ QTransform WindowItem::layoutTransitionInputTransform() const
 
 void WindowItem::handlePrepareFrame(SceneView *view, std::chrono::nanoseconds timestamp)
 {
-    if (!m_layoutTransition || !view || view->logicalOutput() != m_window->output()) {
+    if (!m_layoutTransition || !view || view->logicalOutput() != m_window->output() || view != primaryLayoutView(this, m_window)) {
         return;
     }
     auto &motion = *m_layoutTransition;
@@ -268,7 +302,7 @@ void WindowItem::handlePrepareFrame(SceneView *view, std::chrono::nanoseconds ti
 
 void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, OutputFrame *frame, std::chrono::milliseconds)
 {
-    if (!frame || !view || !output || output != m_window->output() || !canAnimateLayout()) {
+    if (!frame || !view || !output || output != m_window->output() || view != primaryLayoutView(this, m_window) || !canAnimateLayout()) {
         return;
     }
     const RectF shown = m_paintedLayoutFrame.value_or(m_window->frameGeometry());

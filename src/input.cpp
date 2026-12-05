@@ -1757,7 +1757,8 @@ public:
         }
 
         // send mouse up
-        QMouseEvent e(QEvent::MouseButtonRelease, m_lastLocalTouchPos, m_lastGlobalTouchPos, Qt::LeftButton, Qt::MouseButtons(), input()->keyboardModifiers());
+        const QPointF localPos = decoration->window()->mapToFrame(m_lastGlobalTouchPos);
+        QMouseEvent e(QEvent::MouseButtonRelease, localPos, m_lastGlobalTouchPos, Qt::LeftButton, Qt::MouseButtons(), input()->keyboardModifiers());
         e.setAccepted(false);
         QCoreApplication::sendEvent(decoration->decoration(), &e);
         decoration->window()->processDecorationButtonRelease(Qt::LeftButton);
@@ -2582,8 +2583,9 @@ public:
     {
         connect(waylandServer()->seat(), &SeatInterface::dragRequested, this, [](AbstractDataSource *source, SurfaceInterface *origin, quint32 serial, DragAndDropIcon *dragIcon) {
             if (auto window = waylandServer()->findWindow(origin->mainSurface())) {
-                QMatrix4x4 transformation = window->inputTransformation();
+                QMatrix4x4 transformation;
                 transformation.translate(-QVector3D(origin->mapToMainSurface(QPointF(0, 0))));
+                transformation *= window->inputTransformation();
 
                 if (waylandServer()->seat()->hasImplicitPointerGrab(serial)) {
                     if (waylandServer()->seat()->startPointerDrag(source, origin, waylandServer()->seat()->pointerPos(), transformation, serial, dragIcon)) {
@@ -2905,8 +2907,9 @@ private:
         if (dragTarget && dragTarget->surface()) {
             const auto [effectiveSurface, offset] = dragTarget->surface()->mapToInputSurface(dragTarget->mapToLocal(position));
             if (seat->dragSurface() != effectiveSurface) {
-                QMatrix4x4 inputTransformation = dragTarget->inputTransformation();
+                QMatrix4x4 inputTransformation;
                 inputTransformation.translate(-QVector3D(effectiveSurface->mapToMainSurface(QPointF(0, 0))));
+                inputTransformation *= dragTarget->inputTransformation();
                 seat->setDragTarget(dropHandler(dragTarget), effectiveSurface, position, inputTransformation);
             } else {
                 seat->notifyDragMotion(position);

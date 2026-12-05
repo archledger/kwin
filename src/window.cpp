@@ -4033,6 +4033,15 @@ bool Window::transientOwnershipIsCurrent(quint64 generation) const
     return m_requestedTile == tile && m_requestedTransientTileGeneration == generation && (!m_tile || m_tile == tile);
 }
 
+bool Window::transientAdoptionRequestIsCurrent(quint64 ownerGeneration, quint64 geometryGeneration) const
+{
+    return ownerGeneration && geometryGeneration && m_activeTransientRequest
+        && m_transientOwnership && m_transientOwnership->executing
+        && m_activeTransientRequest->m_ownerGeneration == ownerGeneration
+        && m_activeTransientRequest->m_geometryGeneration == geometryGeneration
+        && transientRequestIsCurrent(*m_activeTransientRequest);
+}
+
 bool Window::assignmentGeometrySyncIsCurrent(AssignmentGeometrySync &sync) const
 {
     if (assignmentResultIsCurrent(sync.result) && (!sync.hadOutput || sync.output)) {

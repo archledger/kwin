@@ -2017,6 +2017,7 @@ private:
     // with this window as member in a current context, and the association unchanged. Admission
     // feasibility is deliberately not reused: an owner may legitimately be maximized.
     bool transientOwnershipIsCurrent(quint64 generation) const;
+    bool transientAdoptionRequestIsCurrent(quint64 ownerGeneration, quint64 geometryGeneration) const;
     // A heap checkpoint for a result carrier; the fence constructor itself stays Window-private.
     std::unique_ptr<TileAssignmentFence> makeTileAssignmentCheckpoint();
     // Normalizes a maximized window to the Restore mode for an ordinary guarded ingress, with its
