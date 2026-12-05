@@ -284,6 +284,74 @@ class KdeMasterLaneTest(unittest.TestCase):
                 self.assertRegex(pin[1], r"^[0-9a-f]{40}$")
         self.assertEqual(len({repo for repo, _ in pins}), len(pins))
 
+    def test_required_upstream_api_pins(self):
+        pins = dict(self.pins())
+        self.assertEqual(pins["kdecoration"], "694d746eff7a70cac0a55c83360364135ef14c64")
+        self.assertEqual(pins["plasma-wayland-protocols"], "cd65734cccdf2c60b2e446b0e6416400e697755d")
+
+    def test_dependency_fetches_use_official_namespaces(self):
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        for repo, expected in (
+            ("kdecoration", "https://invent.kde.org/plasma/kdecoration.git"),
+            ("plasma-wayland-protocols", "https://invent.kde.org/libraries/plasma-wayland-protocols.git"),
+        ):
+            with self.subTest(repo=repo), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                calls = root / "git-calls"
+                (bin_dir / "git").write_text(
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = init ]; then exit 0; fi\n"
+                    "printf '%s\\n' \"$@\" >> \"$CALLS\"\n"
+                    "exit 1\n"
+                )
+                (bin_dir / "git").chmod(0o755)
+                (bin_dir / "dnf").write_text("#!/bin/sh\nexit 0\n")
+                (bin_dir / "dnf").chmod(0o755)
+                deps = root / "deps.txt"
+                deps.write_text(f"{repo} {commit}\n")
+                packages = root / "packages.tsv"
+                packages.write_text("")
+                env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], CALLS=str(calls))
+                result = subprocess.run(
+                    ["bash", str(self.ci / "kde-master-build.sh"), str(deps), str(packages)],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{expected}\n{commit}", calls.read_text())
+
+    def test_protocol_version_from_project_declaration(self):
+        commit = "cd65734cccdf2c60b2e446b0e6416400e697755d"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "git").write_text(
+                "#!/usr/bin/python3\n"
+                "import os, pathlib, sys\n"
+                "args=sys.argv[1:]\n"
+                "if args[0]=='init': pathlib.Path(args[2]).mkdir(parents=True, exist_ok=True)\n"
+                "elif args[2]=='fetch': (pathlib.Path(args[1])/'CMakeLists.txt').write_text('project(PlasmaWaylandProtocols VERSION 1.23.0)\\n')\n"
+                "elif args[2]=='rev-parse': print(os.environ['FAKE_COMMIT'])\n"
+                "raise SystemExit(0)\n"
+            )
+            (bin_dir / "git").chmod(0o755)
+            for tool in ("dnf", "cmake", "rpm", "rm"):
+                (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+                (bin_dir / tool).chmod(0o755)
+            deps = root / "deps.txt"
+            deps.write_text(f"plasma-wayland-protocols {commit}\n")
+            packages = root / "packages.tsv"
+            packages.write_text("")
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], FAKE_COMMIT=commit)
+            result = subprocess.run(
+                ["bash", str(self.ci / "kde-master-build.sh"), str(deps), str(packages)],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(packages.read_text(), f"kde-master:plasma-wayland-protocols\t{commit}\n")
+
     def test_malformed_pin_stops_the_build_before_anything_is_fetched(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
