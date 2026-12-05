@@ -6,19 +6,25 @@
 #include "transienttilecontroller.h"
 
 #include "config-kwin.h"
+#include "core/output.h"
+#include "core/pixelgrid.h"
 #include "tile.h"
 #include "tilemanager.h"
 #include "transientplacementwriter.h"
 #include "virtualdesktops.h"
+#include "wayland/surface.h"
 #include "window.h"
 #include "workspace.h"
+#include "xdgshellwindow.h"
 
 #if KWIN_BUILD_ACTIVITIES
 #include "activities.h"
 #endif
 
 #include <QScopeGuard>
+#include <QSet>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -771,6 +777,348 @@ bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Windo
     window->performMoveResize(frame, Window::MoveResizeMode::MoveResize,
                               Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::LayoutStackRestore, true, 0, {.provider = provider}});
     return true;
+}
+
+QSizeF TransientTileController::workspaceLayoutMinimum(Window *window)
+{
+    if (!window || window->isDeleted()) {
+        return {};
+    }
+    const auto minimum = window->minSize();
+    if (const auto xdg = qobject_cast<XdgToplevelWindow *>(window); xdg && xdg->surface()) {
+        const qreal scale = xdg->nextTargetScale();
+        const qreal clientScale = xdg->surface()->serverScale() * xdg->surface()->compositorToClientScale();
+        const auto fittedMinimum = [scale, clientScale](qreal length) {
+            // The minimum must survive both grids. At 133⅓%, a 160px client minimum
+            // can commit as 159.75px and fail the frame's size constraint.
+            const qreal minimumPixels = std::ceil(length * scale);
+            const qreal clientUnits = std::ceil(std::max(length, (minimumPixels - 0.5) / scale) * clientScale);
+            const qreal fitted = snapToPixels(clientUnits / clientScale, scale);
+            return fitted >= length || qFuzzyCompare(fitted, length)
+                ? fitted
+                : snapToPixels((clientUnits + 1) / clientScale, scale);
+        };
+        return xdg->nextClientSizeToFrameSize(QSizeF(fittedMinimum(minimum.width()), fittedMinimum(minimum.height())));
+    }
+    return window->nextClientSizeToFrameSize(minimum);
+}
+
+void TransientTileController::trackWorkspaceLayoutWindow(Window *window, quint64 geometryGeneration, const RectF &target, bool restore)
+{
+    const QUuid id = window->internalId();
+    if (auto entry = m_workspaceLayoutEntries.find(id); entry != m_workspaceLayoutEntries.end()) {
+        disconnect(entry->destroyed);
+        cancelWorkspaceLayoutBatch(entry->revision);
+    }
+    m_workspaceLayoutBatches[m_workspaceLayoutRevision].pending.insert(id);
+    m_workspaceLayoutEntries.insert(id, {window, geometryGeneration, m_workspaceLayoutRevision, target, restore, false, {}});
+    m_workspaceLayoutEntries[id].destroyed = connect(window, &QObject::destroyed, this, [this, id]() {
+        const auto entry = m_workspaceLayoutEntries.constFind(id);
+        if (entry != m_workspaceLayoutEntries.constEnd()) {
+            cancelWorkspaceLayoutBatch(entry->revision);
+        }
+    });
+}
+
+void TransientTileController::clearWorkspaceLayoutEntry(const QUuid &id, quint64 revision)
+{
+    const auto entry = m_workspaceLayoutEntries.find(id);
+    if (entry != m_workspaceLayoutEntries.end() && entry->revision == revision) {
+        disconnect(entry->destroyed);
+        m_workspaceLayoutEntries.erase(entry);
+    }
+}
+
+void TransientTileController::settleWorkspaceLayoutWindow(const QUuid &id)
+{
+    const auto entry = m_workspaceLayoutEntries.constFind(id);
+    if (entry == m_workspaceLayoutEntries.constEnd()) {
+        return;
+    }
+    const quint64 revision = entry->revision;
+    m_workspaceLayoutBatches[revision].pending.remove(id);
+    clearWorkspaceLayoutEntry(id, revision);
+    pruneWorkspaceLayoutPending(revision);
+}
+
+void TransientTileController::cancelWorkspaceLayoutBatch(quint64 revision)
+{
+    auto batch = m_workspaceLayoutBatches.find(revision);
+    if (batch == m_workspaceLayoutBatches.end() || batch->status != 0) {
+        return;
+    }
+    batch->status = 3;
+    for (const auto &id : std::as_const(batch->pending)) {
+        clearWorkspaceLayoutEntry(id, revision);
+    }
+    batch->pending.clear();
+}
+
+void TransientTileController::pruneWorkspaceLayoutPending(quint64 revision)
+{
+    auto batch = m_workspaceLayoutBatches.find(revision);
+    if (batch == m_workspaceLayoutBatches.end() || batch->status != 0 || !batch->pending.isEmpty()) {
+        return;
+    }
+    batch->status = 1;
+    Q_EMIT workspaceLayoutSettled(revision);
+}
+
+void TransientTileController::commitWorkspaceLayout(Window *window, const QRectF &frame, bool acknowledged, bool hasBuffer,
+                                                    const Window::GeometryRequestOrigin &origin)
+{
+    auto entry = m_workspaceLayoutEntries.find(window->internalId());
+    if (entry == m_workspaceLayoutEntries.end() || origin.geometryGeneration < entry->geometryGeneration) {
+        return;
+    }
+    if (!window->geometryRequestIsCurrent(entry->geometryGeneration)
+        || origin.kind != Window::GeometryRequestOrigin::Kind::WorkspaceLayout
+        || window->isFullScreen() || window->maximizeMode() != MaximizeRestore) {
+        cancelWorkspaceLayoutBatch(entry->revision);
+        return;
+    }
+    const quint64 revision = entry->revision;
+    auto batch = m_workspaceLayoutBatches.find(revision);
+    if (batch == m_workspaceLayoutBatches.end() || batch->status != 0) {
+        return;
+    }
+    const quint64 generation = entry->geometryGeneration;
+    if (acknowledged && origin.geometryGeneration == generation) {
+        entry->acknowledged = true;
+    }
+    if (!entry->acknowledged || origin.geometryGeneration != generation) {
+        return;
+    }
+    const RectF committed(frame);
+    const auto matchesTarget = [&](const RectF &candidate) {
+        if (candidate == entry->target) {
+            return true;
+        }
+        if (const auto xdg = qobject_cast<const XdgToplevelWindow *>(window)) {
+            return xdg->matchesWorkspaceLayoutFrame(candidate, entry->target);
+        }
+        return false;
+    };
+    // A no-buffer ACK says nothing about a size response yet, even when the client is active.
+    if (!matchesTarget(committed) && !hasBuffer) {
+        return;
+    }
+    if (matchesTarget(committed) && committed == window->frameGeometry()
+        && (window->moveResizeGeometry() == committed || window->moveResizeGeometry() == entry->target)) {
+        if (!window->workspaceLayoutPendingGeneration(generation)) {
+            settleWorkspaceLayoutWindow(window->internalId());
+        }
+        return;
+    }
+    if (!hasBuffer) {
+        return;
+    }
+    batch->status = 2;
+    for (const auto &id : std::as_const(batch->pending)) {
+        clearWorkspaceLayoutEntry(id, revision);
+    }
+    batch->pending.clear();
+    Q_EMIT workspaceLayoutMismatch(revision, frame);
+}
+
+std::optional<RectF> TransientTileController::pendingWorkspaceLayoutTarget(const Window *window,
+                                                                           const Window::GeometryRequestOrigin &origin) const
+{
+    if (!window || origin.kind != Window::GeometryRequestOrigin::Kind::WorkspaceLayout) {
+        return std::nullopt;
+    }
+    const auto entry = m_workspaceLayoutEntries.constFind(window->internalId());
+    if (entry == m_workspaceLayoutEntries.constEnd() || !entry->acknowledged
+        || entry->geometryGeneration != origin.geometryGeneration
+        || !window->geometryRequestIsCurrent(entry->geometryGeneration)
+        || window->isFullScreen() || window->maximizeMode() != MaximizeRestore
+        || window->workspaceLayoutPendingGeneration(entry->geometryGeneration)) {
+        return std::nullopt;
+    }
+    const auto batch = m_workspaceLayoutBatches.constFind(entry->revision);
+    if (batch == m_workspaceLayoutBatches.constEnd() || batch->status != 0) {
+        return std::nullopt;
+    }
+    return entry->target;
+}
+
+int TransientTileController::workspaceLayoutStatus(qulonglong revision) const
+{
+    const auto batch = m_workspaceLayoutBatches.constFind(revision);
+    return batch == m_workspaceLayoutBatches.constEnd() ? -1 : batch->status;
+}
+
+TransientTileController::Result TransientTileController::applyWorkspaceLayout(LogicalOutput *output, VirtualDesktop *desktop,
+                                                                              const QList<WorkspaceFrame> &frames, bool restore,
+                                                                              const QUuid &provider, quint64 *revisionOut)
+{
+    auto *ws = workspace();
+    const QPointer<TransientPlacementWriter> writer(ws->placementWriter());
+    if (!writer || !writer->isProviderRegistered(provider)) {
+        return Result::Refused;
+    }
+    if (m_mutating || m_shuttingDown) {
+        return Result::Busy;
+    }
+    if (!output || !desktop || !ws->outputs().contains(output)
+        || !VirtualDesktopManager::self()->desktops().contains(desktop)) {
+        return Result::InvalidContext;
+    }
+    const RectF area = ws->clientArea(MaximizeArea, output);
+    const auto eligible = [&](Window *window, bool restoring) {
+        return window && !window->isDeleted() && window->readyForPainting() && window->isNormalWindow() && !window->isTransient()
+            && (!window->isMinimized() || restoring) && window->isOnCurrentActivity()
+            && window->desktops() == QList<VirtualDesktop *>{desktop} && window->moveResizeOutput() == output
+            && !window->hasTransientOwnershipRecord() && !window->tile() && !window->requestedTile()
+            && window->isMovable() && window->isResizable() && !window->isInteractiveMoveResize()
+            && !window->isFullScreen() && !window->isRequestedFullScreen()
+            && window->maximizeMode() == MaximizeMode::MaximizeRestore
+            && window->requestedMaximizeMode() == MaximizeMode::MaximizeRestore
+            && freeOfNativeMembership(window);
+    };
+    struct PendingFrame
+    {
+        QPointer<Window> window;
+        RectF target;
+        RectF previousTarget;
+        Window::GeometryRequestOrigin previousOrigin;
+        quint64 geometryGeneration;
+        bool minimized;
+    };
+    QList<PendingFrame> pending;
+    QSet<QUuid> seen;
+    const auto targetFeasible = [restore](Window *window, const RectF &target) {
+        if (restore) {
+            if (const auto xdg = qobject_cast<XdgToplevelWindow *>(window)) {
+                return xdg->isWorkspaceLayoutRestoreTargetFeasible(target);
+            }
+        }
+        return window->isTransientTileTargetFeasible(target);
+    };
+    for (const auto &[id, frame] : frames) {
+        Window *window = ws->findWindow(id);
+        if (!eligible(window, true) || seen.contains(id)) {
+            return Result::Ineligible;
+        }
+        const auto &origin = window->m_geometryRequestOrigin;
+        const bool owned = origin.kind == Window::GeometryRequestOrigin::Kind::WorkspaceLayout && origin.authority.provider == provider;
+        if (restore && !owned) {
+            return Result::Refused;
+        }
+        if (window->isMinimized() && !owned) {
+            return Result::Ineligible;
+        }
+        if (window->geometryRequestGeneration() >= std::numeric_limits<quint64>::max() - 1) {
+            return Result::GenerationExhausted;
+        }
+        const auto coordinates = {frame.x(), frame.y(), frame.width(), frame.height()};
+        const bool finite = std::ranges::all_of(coordinates, [](qreal value) {
+            return std::isfinite(value);
+        });
+        if (!finite || frame.isEmpty() || (restore ? !area.intersects(frame) : !area.contains(frame))) {
+            return Result::InvalidGeometry;
+        }
+        const RectF target = restore ? window->transientFloatingImage(frame) : window->transientTileFrame(frame);
+        if (!targetFeasible(window, target) || (restore && !area.intersects(target))) {
+            return Result::InvalidGeometry;
+        }
+        const bool overlaps = !restore && std::ranges::any_of(pending, [&](const auto &other) {
+            return other.target.intersects(target);
+        });
+        if (!restore && (!frame.contains(target) || overlaps)) {
+            return Result::InvalidGeometry;
+        }
+        seen.insert(id);
+        pending.push_back({window, target, window->moveResizeGeometry(), origin,
+                           window->geometryRequestGeneration(), window->isMinimized()});
+    }
+
+    const QPointer<TransientTileController> controller(this);
+    const QPointer<LogicalOutput> contextOutput(output);
+    const QPointer<VirtualDesktop> contextDesktop(desktop);
+    const auto current = [&]() {
+        return controller && !controller->m_shuttingDown && contextOutput && contextDesktop && writer
+            && writer->isProviderRegistered(provider) && ws->outputs().contains(output)
+            && VirtualDesktopManager::self()->desktops().contains(desktop) && ws->clientArea(MaximizeArea, output) == area;
+    };
+    const Mutation mutation(this);
+    const auto memberCurrent = [&](const PendingFrame &entry, quint64 generation) {
+        return eligible(entry.window, true) && entry.window->isMinimized() == entry.minimized
+            && entry.window->geometryRequestIsCurrent(generation);
+    };
+    const quint64 revision = ++m_workspaceLayoutRevision;
+    m_workspaceLayoutBatches.insert(revision, {});
+    while (m_workspaceLayoutBatches.size() > 64) {
+        auto oldest = m_workspaceLayoutBatches.begin();
+        while (oldest != m_workspaceLayoutBatches.end() && oldest.value().status == 0) {
+            ++oldest;
+        }
+        if (oldest == m_workspaceLayoutBatches.end()) {
+            break;
+        }
+        m_workspaceLayoutBatches.erase(oldest);
+    }
+    auto prune = qScopeGuard([&]() {
+        if (controller) {
+            pruneWorkspaceLayoutPending(revision);
+        }
+    });
+    qsizetype dispatched = 0;
+    auto rollback = qScopeGuard([&]() {
+        if (!controller) {
+            return;
+        }
+        cancelWorkspaceLayoutBatch(revision);
+        // A geometry signal can change another member mid-dispatch. Undo only the
+        // requests this batch still owns, leaving the newer request alone.
+        while (dispatched > 0) {
+            const auto &entry = pending[--dispatched];
+            if (controller && contextOutput && contextDesktop && eligible(entry.window, true)
+                && entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
+                auto origin = entry.previousOrigin;
+                origin.layoutTransition = false;
+                entry.window->performMoveResize(entry.previousTarget, Window::MoveResizeMode::MoveResize, origin);
+            }
+        }
+    });
+    for (const auto &entry : pending) {
+        if (!current() || !memberCurrent(entry, entry.geometryGeneration)
+            || !targetFeasible(entry.window, entry.target)) {
+            return Result::Superseded;
+        }
+        ++dispatched;
+        trackWorkspaceLayoutWindow(entry.window, entry.geometryGeneration + 1, entry.target, restore);
+        entry.window->performMoveResize(entry.target, Window::MoveResizeMode::MoveResize,
+                                        Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::WorkspaceLayout, true, 0, {.provider = provider}});
+        if (!current() || !entry.window || !entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
+            return Result::Superseded;
+        }
+    }
+    const bool allCurrent = std::ranges::all_of(pending, [&](const auto &entry) {
+        return memberCurrent(entry, entry.geometryGeneration + 1);
+    });
+    if (!allCurrent) {
+        return Result::Superseded;
+    }
+    rollback.dismiss();
+    if (revisionOut) {
+        *revisionOut = revision;
+    }
+    for (const auto &entry : pending) {
+        if (!controller) {
+            break;
+        }
+        if (entry.window && m_workspaceLayoutEntries.contains(entry.window->internalId())
+            && entry.window->frameGeometry() == entry.window->moveResizeGeometry()
+            && !entry.window->workspaceLayoutPendingGeneration(entry.geometryGeneration + 1)) {
+            settleWorkspaceLayoutWindow(entry.window->internalId());
+        }
+    }
+    prune.dismiss();
+    if (controller) {
+        pruneWorkspaceLayoutPending(revision);
+    }
+    return Result::Accepted;
 }
 
 TransientTileController::Result TransientTileController::placeStackWindow(quint64 generation, Window *window, const RectF &cell,
