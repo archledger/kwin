@@ -13220,6 +13220,7 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit_data()
     QTest::addColumn<bool>("resize");
     QTest::addColumn<qreal>("titleBar");
     QTest::addColumn<int>("variant");
+    QTest::addColumn<int>("maximize");
     // A title bar of 50 at 133% (66.67 device pixels) fits both cells to 443.75. Without the
     // decoration, as while fullscreen, the 444 cell fits to 444 and the 445 cell to 444.75. One
     // of 50.25 (67 device pixels) fits the 444 cell to 444 either way.
@@ -13227,15 +13228,36 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit_data()
     // width; otherwise admitted to the whole width directly.
     // variant 0: the ordinary toggle; 1: the exit while the entry's configure is unanswered;
     // 2: the returning borders change once the exit's request is staged; 3: a client maximum
-    // height of 400, set while fullscreen, that the cell fits only under the returning decoration.
-    QTest::newRow("cell444-resized") << 444 << true << 50.0 << 0;
-    QTest::newRow("cell444-direct") << 444 << false << 50.0 << 0;
-    QTest::newRow("cell445-resized") << 445 << true << 50.0 << 0;
-    QTest::newRow("cell445-direct") << 445 << false << 50.0 << 0;
-    QTest::newRow("cell444-title50.25-resized") << 444 << true << 50.25 << 0;
-    QTest::newRow("cell445-entry-pending") << 445 << false << 50.0 << 1;
-    QTest::newRow("cell445-borders-change") << 445 << false << 50.0 << 2;
-    QTest::newRow("cell445-maximum-height") << 445 << false << 50.0 << 3;
+    // height of 400, set while fullscreen, that the cell fits only under the returning decoration;
+    // 4 (horizontal only): a client maximum width of 1000, set while fullscreen, between the owned
+    // width and the work area's; 5 (horizontal only): one of 600, below the owned width, published while
+    // fullscreen and withdrawn after the return, before the mode is left; 6 (horizontal only): the
+    // caption, set while fullscreen, gives the returning decoration a title of 51.
+    // maximize: the mode the window is in, on a half-width (714) leaf, before the fullscreen toggle
+    // and after it; resize then narrows and widens back to the half.
+    QTest::newRow("cell444-resized") << 444 << true << 50.0 << 0 << int(MaximizeRestore);
+    QTest::newRow("cell444-direct") << 444 << false << 50.0 << 0 << int(MaximizeRestore);
+    QTest::newRow("cell445-resized") << 445 << true << 50.0 << 0 << int(MaximizeRestore);
+    QTest::newRow("cell445-direct") << 445 << false << 50.0 << 0 << int(MaximizeRestore);
+    QTest::newRow("cell444-title50.25-resized") << 444 << true << 50.25 << 0 << int(MaximizeRestore);
+    QTest::newRow("cell445-entry-pending") << 445 << false << 50.0 << 1 << int(MaximizeRestore);
+    QTest::newRow("cell445-borders-change") << 445 << false << 50.0 << 2 << int(MaximizeRestore);
+    QTest::newRow("cell445-maximum-height") << 445 << false << 50.0 << 3 << int(MaximizeRestore);
+    // The released axis of a horizontal maximize is the height: the 445 cell is the discriminator.
+    // Under a 50 title the 444 cell's undecorated fit still settles at 443.75, but is requested as
+    // 444; under 50.25 it fits to 444 both ways. The vertical maximize releases the width, which
+    // no title bar changes.
+    QTest::newRow("cell445-horizontal-direct") << 445 << false << 50.0 << 0 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-horizontal-resized") << 445 << true << 50.0 << 0 << int(MaximizeHorizontal);
+    QTest::newRow("cell444-horizontal-direct") << 444 << false << 50.0 << 0 << int(MaximizeHorizontal);
+    QTest::newRow("cell444-title50.25-horizontal-direct") << 444 << false << 50.25 << 0 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-horizontal-borders-change") << 445 << false << 50.0 << 2 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-horizontal-maximum-width") << 445 << false << 50.0 << 4 << int(MaximizeHorizontal);
+    QTest::newRow("cell444-title50.25-horizontal-borders-change") << 444 << false << 50.25 << 2 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-horizontal-maximum-width-600") << 445 << false << 50.0 << 5 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-horizontal-title-changed") << 445 << false << 50.0 << 6 << int(MaximizeHorizontal);
+    QTest::newRow("cell445-vertical-direct") << 445 << false << 50.0 << 0 << int(MaximizeVertical);
+    QTest::newRow("cell445-vertical-resized") << 445 << true << 50.0 << 0 << int(MaximizeVertical);
 }
 
 void TestXdgShellWindow::testFixedBorderFullScreenExit()
@@ -13248,6 +13270,9 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     QFETCH(bool, resize);
     QFETCH(qreal, titleBar);
     QFETCH(int, variant);
+    QFETCH(int, maximize);
+    const MaximizeMode mode = MaximizeMode(maximize);
+    QVERIFY(mode == MaximizeRestore ? variant < 4 : (variant == 0 || variant == 2 || variant >= 4));
     using Result = TransientTileController::Result;
     const QMarginsF borders(0, titleBar, 0, 0);
     const QString fakeClass = QStringLiteral("FakeDecoWithShadows");
@@ -13286,12 +13311,16 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
 
     // The leaf is the cell and the tile padding (4 above, 2 below) high: 451 of 900 for 445.
     const qreal relativeHeight = (cellHeight + 6) / 900.0;
-    const RectF fullLeaf(0, 0, 1, relativeHeight);
+    // Without a mode the leaf is the whole width (a 1432 cell); with one, the left half (714).
+    const qreal finalWidth = mode == MaximizeRestore ? 1.0 : 0.5;
+    const int cellWidth = mode == MaximizeRestore ? 1432 : 714;
+    const qreal frameWidth = mode == MaximizeRestore ? 1431.75 : 714;
+    const RectF fullLeaf(0, 0, finalWidth, relativeHeight);
     QVERIFY(publishedRestoreAdmit(&f, true, 1, resize ? RectF(0, 0, 0.5, relativeHeight) : fullLeaf));
     Tile *leaf = f.controller->tile();
     const auto generation = f.controller->generation();
     if (resize) {
-        for (const auto &[width, clientWidth] : {std::pair{0.3625, 516}, std::pair{1.0, 1432}}) {
+        for (const auto &[width, clientWidth] : {std::pair{0.3625, 516}, std::pair{finalWidth, cellWidth}}) {
             const auto request = window->geometryRequestGeneration();
             QCOMPARE(f.controller->setOwnedWidth(generation, window, width), Result::Accepted);
             QCOMPARE(window->geometryRequestGeneration(), request + 1);
@@ -13332,13 +13361,53 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     };
     qInfo().noquote() << describe("before");
     QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
-    QVERIFY2(exactFrame(leaf->windowGeometry(), RectF(4, 4, 1432, cellHeight)), frameText(leaf->windowGeometry()).constData());
-    QVERIFY2(exactFrame(expected, RectF(4, 4, 1431.75, titleBar == 50 ? 443.75 : 444)), frameText(expected).constData());
+    QVERIFY2(exactFrame(leaf->windowGeometry(), RectF(4, 4, cellWidth, cellHeight)), frameText(leaf->windowGeometry()).constData());
+    QVERIFY2(exactFrame(expected, RectF(4, 4, frameWidth, titleBar == 50 ? 443.75 : 444)), frameText(expected).constData());
     QVERIFY(owns());
     QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
     QVERIFY(exactFrame(window->moveResizeGeometry(), expected));
-    QCOMPARE(preModeBuffer, QSize(1432, 394));
+    QCOMPARE(preModeBuffer, QSize(cellWidth, 394));
     QVERIFY(!client.pending(window));
+
+    // The mode the toggle leaves and returns to: maximized axes span the 1440x900 work area, the
+    // released one keeps the owned frame's extent. The vertical request's 850 client rows are
+    // 1133.33 device pixels, which the client-first rounding commits as 1133: 849.75 under the title.
+    RectF modeRequest = expected;
+    RectF modeFrame = expected;
+    QSize modeBuffer = preModeBuffer;
+    if (mode != MaximizeRestore) {
+        const auto request = window->geometryRequestGeneration();
+        window->maximize(mode);
+        QCOMPARE(window->geometryRequestGeneration(), request + 1);
+        if (mode & MaximizeHorizontal) {
+            modeRequest.setLeft(0);
+            modeRequest.setRight(1440);
+            modeFrame.setLeft(0);
+            modeFrame.setRight(1440);
+            modeBuffer.setWidth(1440);
+        }
+        if (mode & MaximizeVertical) {
+            QCOMPARE(titleBar, 50.0);
+            modeRequest.setTop(0);
+            modeRequest.setBottom(900);
+            modeFrame = RectF(modeFrame.x(), 0, modeFrame.width(), 899.75);
+            modeBuffer.setHeight(850);
+        }
+        QVERIFY2(exactFrame(window->moveResizeGeometry(), modeRequest), describe("mode requested").constData());
+        QVERIFY(client.answerAll());
+        qInfo().noquote() << describe("mode committed");
+        QCOMPARE(window->requestedMaximizeMode(), mode);
+        QCOMPARE(window->maximizeMode(), mode);
+        QVERIFY2(exactFrame(window->frameGeometry(), modeFrame), describe("mode frame").constData());
+        QVERIFY(exactFrame(window->moveResizeGeometry(), modeFrame));
+        QCOMPARE(client.committed, modeBuffer);
+        QVERIFY2(owns(), describe("mode owner").constData());
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        QVERIFY(!client.pending(window));
+    }
 
     // Entry.
     QVERIFY(client.configure->isEmpty());
@@ -13357,6 +13426,12 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     if (variant != 1) {
         if (variant == 3) {
             client.shell->set_max_size(0, 400);
+        } else if (variant == 4) {
+            client.shell->set_max_size(1000, 0);
+        } else if (variant == 5) {
+            client.shell->set_max_size(600, 0);
+        } else if (variant == 6) {
+            client.shell->set_title(QStringLiteral("kwin-test-top-border=51"));
         }
         QVERIFY(client.follow());
         QVERIFY(client.answerAll());
@@ -13369,9 +13444,22 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
             QCOMPARE(window->maxSize().height(), 400.0);
             // While fullscreen the cell has no fit under that height: the tile itself is returned.
             QVERIFY(exactFrame(window->transientTileFrame(leaf->windowGeometry()), leaf->windowGeometry()));
+        } else if (variant == 4) {
+            // The owned frame is within the limit and the work area's width is not: only the
+            // recorded frame's feasibility belongs to the exit's decision.
+            QCOMPARE(window->maxSize().width(), 1000.0);
+            QVERIFY(window->constrainFrameSize(expected.size()).width() == frameWidth);
+            QVERIFY(window->constrainFrameSize(modeFrame.size()).width() == 1000);
+        } else if (variant == 5) {
+            // Neither the work area's width nor the owned one is within the limit; the height,
+            // the axis the horizontal maximize releases, is unconstrained.
+            QCOMPARE(window->maxSize().width(), 600.0);
+            QVERIFY(window->constrainFrameSize(expected.size()).width() == 600);
+            QVERIFY(window->constrainFrameSize(expected.size()).height() == expected.height());
+            QVERIFY(window->constrainFrameSize(modeFrame.size()).width() == 600);
         }
     }
-    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+    QCOMPARE(window->requestedMaximizeMode(), mode);
     QVERIFY2(owns(), describe("entry owner").constData());
     QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
     QVERIFY(f.emissions.isEmpty());
@@ -13406,6 +13494,35 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
         QVERIFY(exactFrame(window->frameGeometry(), RectF(0, 0, 1440, 900)));
     }
 
+    if (variant == 6) {
+        // The recorded height is not the fit under a different returning title: nothing is
+        // selected or refitted, and the exit asks for the plan's undecorated fit, as before; the
+        // ownership and its target stay.
+        QCOMPARE(returnedDecoration->nextState()->borders(), QMarginsF(0, 51, 0, 0));
+        QVERIFY2(exactFrame(exitRequested, RectF(0, 4, 1440, 444.75)), describe("changed title").constData());
+        QCOMPARE(window->geometryRequestGeneration(), requestBefore + 1);
+        QCOMPARE(window->requestedMaximizeMode(), mode);
+        QVERIFY2(owns(), describe("changed title owner").constData());
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        return;
+    }
+    if (variant == 2 && titleBar != 50) {
+        // The plan's rectangle already is the fit under the returning title: nothing was selected
+        // or sealed, so the changed borders do not stop the exit's request.
+        QCOMPARE(aboutToChange, 1);
+        QCOMPARE(returnedDecoration->nextState()->borders(), QMarginsF(0, titleBar + 1, 0, 0));
+        QVERIFY2(exactFrame(exitRequested, modeRequest), describe("unsealed").constData());
+        QCOMPARE(window->geometryRequestGeneration(), requestBefore + 1);
+        QCOMPARE(requested.count(), 1);
+        QCOMPARE(window->requestedMaximizeMode(), mode);
+        QVERIFY2(owns(), describe("unsealed owner").constData());
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        return;
+    }
     if (variant == 2) {
         // The callback ran inside the request and changed the basis; the old size check still
         // passes. The state write stands and the staged target is not rolled back; nothing else
@@ -13416,8 +13533,9 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
         QVERIFY(toplevel->m_nextDecorationState);
         QCOMPARE(toplevel->m_nextDecorationState->borders(), changed);
         // The old size check, the client's limits on the undecorated fit, still passes.
-        QCOMPARE(window->constrainFrameSize(QSizeF(1431.75, 444.75)), QSizeF(1431.75, 444.75));
-        QVERIFY2(exactFrame(exitRequested, expected), describe("staged").constData());
+        QCOMPARE(window->constrainFrameSize(QSizeF(frameWidth, 444.75)), QSizeF(frameWidth, 444.75));
+        QVERIFY2(exactFrame(exitRequested, modeRequest), describe("staged").constData());
+        QCOMPARE(window->requestedMaximizeMode(), mode);
         QCOMPARE(window->geometryRequestGeneration(), requestBefore + 1);
         QVERIFY(requested.isEmpty());
         QVERIFY(window->isFullScreen());
@@ -13482,8 +13600,8 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     QVERIFY(!client.pending(window));
     QVERIFY(!window->isRequestedFullScreen());
     QVERIFY(!window->isFullScreen());
-    QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
-    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+    QCOMPARE(window->requestedMaximizeMode(), mode);
+    QCOMPARE(window->maximizeMode(), mode);
     QCOMPARE(window->nextDecoration(), returnedDecoration.data());
     QVERIFY(window->decoration());
     QCOMPARE(window->decoration()->borders(), borders);
@@ -13492,11 +13610,40 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
     QVERIFY(f.emissions.isEmpty());
     QVERIFY(writerUnchanged());
-    QVERIFY2(exactFrame(window->frameGeometry(), expected), describe("exit frame").constData());
-    QVERIFY2(exactFrame(window->moveResizeGeometry(), expected), describe("exit moveResize").constData());
-    QCOMPARE(client.committed, preModeBuffer);
-    QCOMPARE(exitSize, preModeBuffer);
-    QVERIFY2(exactFrame(exitRequested, expected), frameText(exitRequested).constData());
+    QVERIFY2(exactFrame(window->frameGeometry(), modeFrame), describe("exit frame").constData());
+    QVERIFY2(exactFrame(window->moveResizeGeometry(), modeFrame), describe("exit moveResize").constData());
+    QCOMPARE(client.committed, modeBuffer);
+    QCOMPARE(exitSize, modeBuffer);
+    // Requested as on the mode's own entry: the exact recorded extent on the released axis.
+    QVERIFY2(exactFrame(exitRequested, modeRequest), frameText(exitRequested).constData());
+
+    if (variant == 5) {
+        // The limit is withdrawn, so that leaving the mode can return to the owned width.
+        client.shell->set_max_size(0, 0);
+        client.surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(client.answerAll());
+        QTRY_VERIFY(window->maxSize().width() > 1440);
+        QVERIFY2(owns(), describe("limit withdrawn").constData());
+        QVERIFY(exactFrame(window->frameGeometry(), modeFrame));
+    }
+    if (mode != MaximizeRestore) {
+        // The ordinary toggle out of the mode returns to the owned frame, with the same ownership.
+        window->maximize(MaximizeRestore);
+        QVERIFY(client.answerAll());
+        qInfo().noquote() << describe("mode exit committed");
+        QCOMPARE(window->requestedMaximizeMode(), MaximizeRestore);
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+        QVERIFY2(owns(), describe("mode exit owner").constData());
+        QVERIFY2(exactFrame(window->frameGeometry(), expected), describe("mode exit frame").constData());
+        QVERIFY(exactFrame(window->moveResizeGeometry(), expected));
+        QVERIFY(exactFrame(window->m_transientOwnership->target, expected));
+        QCOMPARE(client.committed, preModeBuffer);
+        QVERIFY(exactFrame(leaf->relativeGeometry(), fullLeaf));
+        QVERIFY(f.emissions.isEmpty());
+        QVERIFY(writerUnchanged());
+        QVERIFY(!client.pending(window));
+    }
 
     // The same width again is inert.
     const auto request = window->geometryRequestGeneration();
@@ -13504,7 +13651,7 @@ void TestXdgShellWindow::testFixedBorderFullScreenExit()
     const auto continuation = window->m_placementContinuationRevision;
     QVERIFY(client.configure->isEmpty());
     QVERIFY(client.toplevelConfigure->isEmpty());
-    QCOMPARE(f.controller->setOwnedWidth(generation, window, 1.0), Result::Accepted);
+    QCOMPARE(f.controller->setOwnedWidth(generation, window, finalWidth), Result::Accepted);
     QCOMPARE(window->geometryRequestGeneration(), request);
     QCOMPARE(window->m_geometryUpdateGeneration, update);
     QCOMPARE(window->m_placementContinuationRevision, continuation);
