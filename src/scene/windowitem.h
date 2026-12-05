@@ -62,6 +62,8 @@ public:
     void elevate();
     void deelevate();
 
+    QTransform layoutTransitionInputTransform() const;
+
 protected:
     explicit WindowItem(Window *window, Item *parent = nullptr);
     void updateSurfaceItem(std::unique_ptr<SurfaceItem> &&surfaceItem);
@@ -83,6 +85,26 @@ private:
     void updateVisibility();
     void markDamaged();
     void freeze();
+    void startLayoutTransition(const RectF &previous, const RectF &accepted);
+    void finishLayoutTransition();
+    void updateLayoutInput();
+    bool canAnimateLayout() const;
+    void handlePrepareFrame(SceneView *view, std::chrono::nanoseconds timestamp) override;
+    void handleFramePainted(SceneView *view, LogicalOutput *output, OutputFrame *frame, std::chrono::milliseconds timestamp) override;
+
+    struct LayoutTransition
+    {
+        RectF from;
+        RectF to;
+        std::chrono::duration<double> duration;
+        std::optional<std::chrono::nanoseconds> start;
+    };
+    std::optional<LayoutTransition> m_layoutTransition;
+    std::optional<RectF> m_presentedLayoutFrame;
+    std::optional<RectF> m_paintedLayoutFrame;
+    std::optional<std::chrono::nanoseconds> m_lastLayoutPresentation;
+    quint64 m_layoutPresentationEpoch = 0;
+    quint64 m_layoutTargetSerial = 0;
 
     Window *m_window;
     std::unique_ptr<SurfaceItem> m_surfaceItem;

@@ -605,7 +605,7 @@ void PointerInputRedirection::cleanupDecoration(Decoration::DecoratedWindowImpl 
         return;
     }
 
-    auto pos = m_pos - now->window()->pos();
+    auto pos = now->window()->mapToFrame(m_pos);
     QHoverEvent event(QEvent::HoverEnter, pos, QPointF(-1, -1));
     QCoreApplication::instance()->sendEvent(now->decoration(), &event);
     now->window()->processDecorationMove(pos, m_pos);
@@ -616,7 +616,7 @@ void PointerInputRedirection::cleanupDecoration(Decoration::DecoratedWindowImpl 
         update();
         if (oldDeco && oldDeco == decoration() && !decoration()->window()->isInteractiveMove() && !decoration()->window()->isInteractiveResize() && !areButtonsPressed()) {
             // position of window did not change, we need to send HoverMotion manually
-            const QPointF p = m_pos - decoration()->window()->pos();
+            const QPointF p = decoration()->window()->mapToFrame(m_pos);
             QHoverEvent event(QEvent::HoverMove, p, p);
             QCoreApplication::instance()->sendEvent(decoration()->decoration(), &event);
         }
