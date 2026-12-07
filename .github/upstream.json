@@ -2,6 +2,6 @@
   "schema": 1,
   "repository": "https://github.com/KDE/kwin.git",
   "stable_ref": "refs/heads/Plasma/6.8",
-  "stable_commit": "6e1c7993ef8c793b5135d7e8de747f71c7b16a94",
+  "stable_commit": "0fc378024a1bc85c6105a347cba626e2e9051bb6",
   "preview_ref": "refs/heads/master"
 }
