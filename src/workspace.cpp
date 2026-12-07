@@ -466,7 +466,19 @@ void Workspace::initializeX11()
     Xcb::Extensions::self();
 
     // Call this before XSelectInput() on the root window
-    m_startup = std::make_unique<KStartupInfo>(KStartupInfo::DisableKWinModule | KStartupInfo::AnnounceSilenceChanges, this);
+    m_startup = std::make_unique<KStartupInfo>(KStartupInfo::DisableKWinModule, this);
+
+    connect(m_startup.get(), &KStartupInfo::gotNewStartup, this, [this](const KStartupInfoId &id, const KStartupInfoData &data) {
+        const auto icon = QIcon::fromTheme(data.findIcon(), QIcon::fromTheme(QStringLiteral("system-run")));
+        Q_EMIT startupAdded(id.id(), icon);
+    });
+    connect(m_startup.get(), &KStartupInfo::gotRemoveStartup, this, [this](const KStartupInfoId &id, const KStartupInfoData &data) {
+        Q_EMIT startupRemoved(id.id());
+    });
+    connect(m_startup.get(), &KStartupInfo::gotStartupChange, this, [this](const KStartupInfoId &id, const KStartupInfoData &data) {
+        const auto icon = QIcon::fromTheme(data.findIcon(), QIcon::fromTheme(QStringLiteral("system-run")));
+        Q_EMIT startupChanged(id.id(), icon);
+    });
 
     // Select windowmanager privileges
     selectWmInputEventMask();
@@ -1039,12 +1051,7 @@ void Workspace::addWaylandWindow(Window *window)
     m_windows.append(window);
     addToStack(window);
 
-    const bool shouldActivate = window->wantsInput() && !window->isPopupWindow()
-        && ((mayActivate(window, window->activationToken()) && !window->isDesktop())
-            // focus stealing prevention "low" should always activate new windows
-            || (!window->isDesktop() && options->focusStealingPreventionLevel() <= FocusStealingPreventionLevel::Low)
-            // If there's no active window, make this desktop the active one.
-            || !activeWindow());
+    const bool shouldActivate = window->wantsInput() && !window->isPopupWindow() && mayActivateOnMap(window);
     if (!window->isMinimized() && !shouldActivate && !window->isPopupWindow()) {
         // This window won't be activated, so move it out of the way
         // of the active window
@@ -1504,14 +1511,12 @@ void Workspace::updateOutputs()
     const auto availableOutputs = kwinApp()->outputBackend()->outputs();
     const auto oldLogicalOutputs = m_outputs;
     QHash<LogicalOutput *, Rect> oldGeometries;
-    QHash<LogicalOutput *, QString> oldIds;
     for (BackendOutput *output : availableOutputs) {
         retainBackend(output);
     }
     for (LogicalOutput *output : oldLogicalOutputs) {
         retainOutput(output);
         oldGeometries.insert(output, output->geometry());
-        oldIds.insert(output, output->uuid());
     }
     QHash<Window *, LogicalOutput *> oldMoveResizeOutputs;
     for (Window *window : m_windows) {
@@ -1521,9 +1526,7 @@ void Workspace::updateOutputs()
             oldMoveResizeOutputs[window] = window->moveResizeOutput();
         }
     }
-    const bool removedWhileDpmsOff = m_dpms == DpmsState::Off;
     QList<BackendOutput *> newBackendOutputs;
-    bool wakeUp = false;
 
     for (BackendOutput *output : availableOutputs) {
         if (!wantsToManage(output)) {
@@ -1565,7 +1568,6 @@ void Workspace::updateOutputs()
         double scale;
         QString description;
         uint32_t priority;
-        bool wakeUp;
         LogicalOutput *logical = nullptr;
         bool added = false;
     };
@@ -1580,7 +1582,6 @@ void Workspace::updateOutputs()
             .scale = output->scale(),
             .description = generateDescription(output, newBackendOutputs),
             .priority = output->priority(),
-            .wakeUp = !output->isPlaceholder() && !m_recentlyRemovedDpmsOffOutputs.contains(output->uuid()),
         });
     }
     // we need to normalize output positions, as some applications
@@ -1650,7 +1651,6 @@ void Workspace::updateOutputs()
         }
         if (added.contains(state.logical)) {
             Q_EMIT outputAdded(state.logical);
-            wakeUp |= state.wakeUp;
         }
     }
 
@@ -1785,21 +1785,33 @@ void Workspace::updateOutputs()
     Q_EMIT outputsChanged();
 
     for (LogicalOutput *output : removed) {
-        if (removedWhileDpmsOff) {
-            const auto uuid = oldIds.value(output);
-            m_recentlyRemovedDpmsOffOutputs.push_back(uuid);
-            QTimer::singleShot(s_dpmsTimeout, this, [this, uuid]() {
-                m_recentlyRemovedDpmsOffOutputs.removeOne(uuid);
-            });
-        }
         output->backendOutput()->unref();
         output->unref();
     }
 
     // if a new output was added, turn all displays on
+    const bool wakeUp = std::ranges::any_of(availableOutputs, [this](BackendOutput *output) {
+        return !output->isPlaceholder()
+            && !output->isNonDesktop()
+            && !m_previousBackendOutputs.contains(output->uuid())
+            && !m_recentlyRemovedDpmsOffOutputs.contains(output->uuid());
+    });
     if (wakeUp) {
         requestDpmsState(DpmsState::On);
     }
+
+    if (m_dpms == Workspace::DpmsState::Off) {
+        auto removedOutputs = m_previousBackendOutputs | std::views::filter([&availableOutputs](const QString &uuid) {
+            return !std::ranges::contains(availableOutputs, uuid, &BackendOutput::uuid);
+        });
+        for (const QString &uuid : removedOutputs) {
+            m_recentlyRemovedDpmsOffOutputs.push_back(uuid);
+            QTimer::singleShot(s_dpmsTimeout, this, [this, uuid]() {
+                m_recentlyRemovedDpmsOffOutputs.removeOne(uuid);
+            });
+        }
+    }
+    m_previousBackendOutputs = availableOutputs | std::views::transform(&BackendOutput::uuid) | std::ranges::to<QList>();
 }
 
 void Workspace::assignBrightnessDevices(OutputConfiguration &outputConfig)

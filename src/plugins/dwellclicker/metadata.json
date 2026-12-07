@@ -20,6 +20,7 @@
         "Description[lt]": "Automatiškai atlieka spustelėjimus pele, kai naudotojas nustatytą laiko tarpą nejudina pelės žymeklio",
         "Description[nl]": "Voert automatisch een muisklik uit wanneer de gebruiker de cursor gedurende een ingestelde tijd stilhoudt.",
         "Description[nn]": "Gjer automatisk eit museklikk når peikaren står i ro i ei fastsett tid",
+        "Description[pl]": "Sam klika myszą, gdy użytkownik zatrzyma wskaźnik nieruchomo w miejscu przez ustawioną ilość czasu",
         "Description[pt_BR]": "Executa automaticamente um clique do mouse quando o usuário mantém o cursor parado por um período de tempo definido",
         "Description[ru]": "Автоматический щелчок мышью, если указатель мыши остаётся неподвижным в течение заданного времени.",
         "Description[sk]": "Automaticky vykoná kliknutie myšou, keď používateľ nechá kurzor nehybný po nastavený čas",
@@ -31,6 +32,7 @@
         "Description[sv]": "Utför automatiskt ett musklick när användaren håller markören stilla under en viss tid",
         "Description[tr]": "Kullanıcı imleci belirli bir süre hareketsiz tuttuğunda kendiliğinden bir fare tıklaması gerçekleştirir",
         "Description[uk]": "Автоматично виконує клацання кнопкою миші, якщо користувач утримує вказівник нерухомим вказаний проміжок часу",
+        "Description[zh_CN]": "用户光标保持静止一段时间后，自动点击鼠标",
         "Description[zh_TW]": "游標停留一段時間之後自動進行滑鼠點擊",
         "EnabledByDefault": false,
         "License": "GPL",
@@ -53,6 +55,7 @@
         "Name[lt]": "Spustelėjimai stabtelėjant",
         "Name[nl]": "Verblijfklikker",
         "Name[nn]": "Kviletids­klikkar",
+        "Name[pl]": "Klikacz na postoju",
         "Name[pt_BR]": "Clique por permanência",
         "Name[ru]": "Автонажатие",
         "Name[sk]": "Klikanie zotrvaním",
@@ -64,6 +67,7 @@
         "Name[sv]": "Hållklicka",
         "Name[tr]": "Bekleyince Tıklat",
         "Name[uk]": "Клацання з затримкою",
+        "Name[zh_CN]": "悬停点击",
         "Name[zh_TW]": "停留點擊器"
     },
     "org.kde.kwin.effect": {
