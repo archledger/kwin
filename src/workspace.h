@@ -175,7 +175,7 @@ public:
     Window *windowUnderMouse(LogicalOutput *output) const;
 
     void activateWindow(Window *window, bool force = false);
-    bool requestFocus(Window *window, bool force = false);
+    bool requestFocus(Window *window);
     void resetFocus();
     bool restoreFocus();
     void activateNextWindow(Window *window);
@@ -456,6 +456,7 @@ public:
 
     void setActivationToken(const QString &token, UInt32Serial serial, const QString &appId);
     bool mayActivate(Window *window, const QString &token) const;
+    bool mayActivateOnMap(Window *window);
 
     enum class DpmsState {
         Off,
@@ -594,6 +595,10 @@ Q_SIGNALS:
     void stackingOrderChanged();
     void aboutToRearrange();
     void dpmsStateChanged(std::chrono::milliseconds animationTime);
+
+    void startupAdded(const QString &id, const QIcon &icon);
+    void startupChanged(const QString &id, const QIcon &icon);
+    void startupRemoved(const QString &id);
 
 private:
     friend class ::TestXdgShellWindow;
@@ -780,6 +785,7 @@ private:
 
     DpmsState m_dpms = DpmsState::On;
     QList<QString> m_recentlyRemovedDpmsOffOutputs;
+    QList<QString> m_previousBackendOutputs;
     QTimer m_dpmsTimer;
     std::shared_ptr<FileDescriptor> m_sleepInhibitor;
     bool m_sleepPending = false;

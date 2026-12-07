@@ -16,8 +16,8 @@ msgid ""
 msgstr ""
 "Project-Id-Version: kwin\n"
 "Report-Msgid-Bugs-To: https://bugs.kde.org\n"
-"POT-Creation-Date: 2026-11-04 03:16+0000\n"
-"PO-Revision-Date: 2026-11-11 20:41+0300\n"
+"POT-Creation-Date: 2026-12-01 03:12+0000\n"
+"PO-Revision-Date: 2026-12-03 21:02+0300\n"
 "Last-Translator: Emir SARI <emir_sari@icloud.com>\n"
 "Language-Team: Turkish <kde-l10n-tr@kde.org>\n"
 "Language: tr\n"
@@ -3167,7 +3167,7 @@ msgstr "Pencere sınıfı (uygulama)"
 #: rulesettings.kcfg:27
 #, kde-format
 msgid "Window class string match type"
-msgstr "Pencere sınıfı dizi eşleşmesi türü"
+msgstr "Pencere sınıfı dizgesi eşleşme türü"
 
 #. i18n: ectx: label, entry (wmclasscomplete), group ($(ruleDescriptionOrNumber))
 #: rulesettings.kcfg:33
@@ -3185,7 +3185,7 @@ msgstr "Pencere rolü"
 #: rulesettings.kcfg:41
 #, kde-format
 msgid "Window role string match type"
-msgstr "Pencere sınıfı dizisi eşleşmesi türü"
+msgstr "Pencere sınıfı dizgesi eşleşme türü"
 
 #. i18n: ectx: label, entry (title), group ($(ruleDescriptionOrNumber))
 #: rulesettings.kcfg:48
@@ -3197,7 +3197,7 @@ msgstr "Pencere başlığı"
 #: rulesettings.kcfg:51
 #, kde-format
 msgid "Window title string match type"
-msgstr "Pencere başlık dizisi eşleşmesi türü"
+msgstr "Pencere başlık dizgesi eşleşme türü"
 
 #. i18n: ectx: label, entry (clientmachine), group ($(ruleDescriptionOrNumber))
 #: rulesettings.kcfg:58
@@ -3209,7 +3209,7 @@ msgstr "Makine (makine adı)"
 #: rulesettings.kcfg:61
 #, kde-format
 msgid "Machine string match type"
-msgstr "Makine dizisi eşleşme türü"
+msgstr "Makine dizgesi eşleşme türü"
 
 #. i18n: ectx: label, entry (tag), group ($(ruleDescriptionOrNumber))
 #: rulesettings.kcfg:68
@@ -3221,7 +3221,7 @@ msgstr "Pencere künyesi"
 #: rulesettings.kcfg:71
 #, kde-format
 msgid "Window tag string match type"
-msgstr "Pencere künyesi dizisi eşleşme türü"
+msgstr "Pencere künyesi dizgesi eşleşme türü"
 
 #. i18n: ectx: label, entry (hastransientparent), group ($(ruleDescriptionOrNumber))
 #: rulesettings.kcfg:78
@@ -4379,30 +4379,30 @@ msgctxt "Application is not responding, appended to window title"
 msgid "(Not Responding)"
 msgstr "(Yanıt Vermiyor)"
 
-#: workspace.cpp:1348
+#: workspace.cpp:1355
 #, kde-format
 msgid "Built-in Screen"
 msgstr "Yerleşik Ekran"
 
-#: workspace.cpp:1361
+#: workspace.cpp:1368
 #, kde-format
 msgctxt "Display label: manufacturer + model name + connector name"
 msgid "%1 %2 %3"
 msgstr "%1 %2, %3"
 
-#: workspace.cpp:1371
+#: workspace.cpp:1378
 #, kde-format
 msgctxt "Display label: manufacturer + model name + serial number"
 msgid "%1 %2 %3"
 msgstr "%1 %2, %3"
 
-#: workspace.cpp:1374
+#: workspace.cpp:1381
 #, kde-format
 msgctxt "Display label: manufacturer + model name"
 msgid "%1 %2"
 msgstr "%1 %2"
 
-#: workspace.cpp:1843
+#: workspace.cpp:1861
 #, kde-format
 msgctxt "Introductory text shown in the support information."
 msgid ""
