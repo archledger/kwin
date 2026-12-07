@@ -308,8 +308,9 @@ static std::optional<bool> findOverlayCandidates(SceneView *view, Item *item, ss
     }
     opacity *= item->opacity();
     if (opacity < 1.0) {
-        // TODO make the compositor handle this
-        return std::nullopt;
+        // A lower scanout candidate cannot represent this translucent subtree.
+        // Fall back to compositing instead of omitting the subtree.
+        return false;
     }
     maybePushCorners(item, corners);
     auto cleanupCorners = qScopeGuard([&corners]() {
@@ -711,21 +712,22 @@ void WorkspaceScene::postPaint()
     clearStackingOrder();
 }
 
-void WorkspaceScene::paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion)
+PaintResult WorkspaceScene::paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion)
 {
     RenderViewport viewport(painted_delegate->viewport(), painted_delegate->scale(), renderTarget, deviceOffset);
     auto &renderer = m_renderers[painted_delegate->renderDevice()];
 
     if (!renderer->beginFrame(renderTarget, viewport)) {
-        return;
+        return PaintResult::NotStarted;
     }
 
     if (!effects->paintScreen(renderTarget, viewport, m_paintContext.mask, deviceRegion, painted_screen)) {
-        return;
+        return PaintResult::Started;
     }
 
     Q_EMIT frameRendered();
     renderer->endFrame();
+    return PaintResult::Started;
 }
 
 // the function that'll be eventually called by paintScreen() above
