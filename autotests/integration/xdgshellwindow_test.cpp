@@ -687,6 +687,15 @@ private Q_SLOTS:
     void testOutputRemovalPreservesNewerTile();
     void testOutputRemovalMultiDesktop_data();
     void testOutputRemovalMultiDesktop();
+    void testCallbackCloseLifetimeSafety();
+    void testRestoreCompletionPublishedTriggerBAndC();
+    void testNestedPlainCommitDoesNotCompleteRestoration();
+    void testFractionalScaleBoundaryRestoreAndOwnedExit_data();
+    void testFractionalScaleBoundaryRestoreAndOwnedExit();
+    void testCrossScaleTransientFloatingImageMaxSize();
+    void testConfigureDecorationSwitchDisconnectsOldAndClearsNullState();
+    void testUnmatchedAckPreservesLayoutOrigin();
+    void testSuspendedStateOnlyAckPreservesOwnedAndStackResize();
 
 private:
     bool publishedRestoreShow(void *fixture, qreal scale, qreal titleBar);
@@ -12892,7 +12901,7 @@ struct PublishedRestoreFixture
     // Decorated with the plugin's own borders instead of the title bar the fixture keeps.
     bool pluginBorders = false;
     quint64 generation = 0;
-    QList<QPair<QRectF, QRectF>> emissions;
+    QList<std::pair<QRectF, QRectF>> emissions;
     QList<RestoreStep> steps;
 };
 
@@ -14235,9 +14244,9 @@ struct ScriptWidthFixture
     QString token;
     int generation = 0;
     QRectF floating;
-    QList<QPair<QRectF, QRectF>> completions;
+    QList<std::pair<QRectF, QRectF>> completions;
     qsizetype admissionEventsBeforeCommit = 0;
-    QList<QPair<RectF, RectF>> admissionTransitions;
+    QList<std::pair<RectF, RectF>> admissionTransitions;
 };
 
 } // namespace
@@ -16299,10 +16308,14 @@ void TestXdgShellWindow::testRestoreCompletionPublishedLateOwnedConfigure_data()
         QTest::newRow((n + "-late-admission-configure").constData()) << scale << titleBar << 5 << 0;
         QTest::newRow((n + "-control-plain-commit-position-only").constData()) << scale << titleBar << 0 << 3;
         QTest::newRow((n + "-control-skipped-older-matching-restore").constData()) << scale << titleBar << 1 << 4;
+        QTest::newRow((n + "-plain-before-late-owned-width").constData()) << scale << titleBar << 1 << 5;
+        QTest::newRow((n + "-plain-before-late-admission").constData()) << scale << titleBar << 5 << 5;
     }
     // At 133% under a title bar of 50 a maximized or fullscreen restore does not start (#45).
     QTest::newRow("100-late-maximize") << 1.0 << 0.0 << 2 << 0;
     QTest::newRow("100-late-fullscreen") << 1.0 << 0.0 << 3 << 0;
+    QTest::newRow("100-plain-before-late-maximize") << 1.0 << 0.0 << 2 << 5;
+    QTest::newRow("100-plain-before-late-fullscreen") << 1.0 << 0.0 << 3 << 5;
 }
 
 void TestXdgShellWindow::testRestoreCompletionPublishedLateOwnedConfigure()
@@ -16412,12 +16425,19 @@ void TestXdgShellWindow::testRestoreCompletionPublishedLateOwnedConfigure()
         break;
     case 4:
         break;
+    case 5:
+        commit(std::nullopt, f.floatingBuffer);
+        publishedRestoreStep(&f, "plain commit before older configure");
+        commit(olderSerial, olderSize);
+        publishedRestoreStep(&f, "older configure acknowledged and committed after plain commit");
+        break;
     }
     const int restoreStep = f.steps.size();
     commit(restoreSerial, restoreSize);
     publishedRestoreStep(&f, "restore configure acknowledged and committed");
     QVERIFY(!client.configure->wait(100));
-    const QByteArray failures = publishedRestoreFailures(f, response == 3 ? 1 : restoreStep);
+    const int expectedFirstCompleted = (response == 3 || (response == 5 && older == 5)) ? 1 : restoreStep;
+    const QByteArray failures = publishedRestoreFailures(f, expectedFirstCompleted);
     QVERIFY2(failures.isEmpty(), failures.constData());
 }
 
@@ -25089,6 +25109,770 @@ void TestXdgShellWindow::testOutputRemovalMultiDesktop()
     window->setSkipCloseAnimation(true);
     window->destroyWindow();
     QTRY_VERIFY(!guard);
+}
+
+void TestXdgShellWindow::testCallbackCloseLifetimeSafety()
+{
+    // Unload effects so destroyWindow() drops m_refCount to 0 synchronously inside callbacks.
+    QVERIFY(effects);
+    const QStringList loadedEffects = effects->loadedEffects();
+    for (const QString &name : loadedEffects) {
+        effects->unloadEffect(name);
+    }
+    const auto restoreEffects = qScopeGuard([&loadedEffects]() {
+        for (const QString &name : loadedEffects) {
+            effects->loadEffect(name);
+        }
+    });
+
+    Test::setOutputConfig({
+        Rect(0, 0, 1280, 1024),
+        Rect(1280, 0, 1280, 1024),
+    });
+
+    // Path A: Window::checkWorkspacePosition() closing window inside frameGeometryChanged.
+    {
+        auto surface = Test::createSurface();
+        auto shell = Test::createXdgToplevelSurface(surface.get());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::blue);
+        QVERIFY(window);
+        window->setSkipCloseAnimation(true);
+        window->move(QPointF(300, 300));
+        QPointer<Window> guard(window);
+
+        bool closed = false;
+        QObject ctx;
+        connect(window, &Window::frameGeometryAboutToChange, &ctx, [&]() {
+            if (!closed) {
+                closed = true;
+                window->destroyWindow();
+            }
+        });
+        // Trigger Geometry moveResize with an oldOutput that differs from current output.
+        window->checkWorkspacePosition(RectF(1380, 100, 300, 200), workspace()->outputs().at(1));
+        QVERIFY(closed);
+        QVERIFY(!guard);
+    }
+
+    // Path B: XdgToplevelWindow::applyFullScreen() / finishFullScreenLegacy() + handleFullscreenRequested().
+    {
+        auto surface = Test::createSurface();
+        auto shell = Test::createXdgToplevelSurface(surface.get());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::green);
+        QVERIFY(window);
+        window->setSkipCloseAnimation(true);
+        QPointer<Window> guard(window);
+
+        bool closed = false;
+        QObject ctx;
+        connect(window, &Window::frameGeometryAboutToChange, &ctx, [&]() {
+            if (!closed) {
+                closed = true;
+                window->destroyWindow();
+            }
+        });
+        shell->set_fullscreen(nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(closed && !guard, 15000);
+    }
+
+    // Path C: XdgToplevelWindow::maximize() + handleMaximizeRequested() closing inside decoration signal.
+    {
+        auto surface = Test::createSurface();
+        auto shell = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+        auto deco = Test::createXdgToplevelDecorationV1(shell.get());
+        deco->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+        QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::red);
+        QVERIFY(window);
+        QVERIFY(window->decoration());
+        window->setSkipCloseAnimation(true);
+        QPointer<Window> guard(window);
+        auto *xdg = static_cast<XdgToplevelWindow *>(window);
+        QVERIFY(xdg->m_nextDecoration);
+
+        bool closed = false;
+        QObject ctx;
+        connect(xdg->m_nextDecoration->window(), &KDecoration3::DecoratedWindow::maximizedVerticallyChanged, &ctx, [&]() {
+            if (!closed) {
+                closed = true;
+                window->destroyWindow();
+            }
+        });
+        shell->set_maximized();
+        QTRY_VERIFY_WITH_TIMEOUT(closed && !guard, 15000);
+
+        // Verify changeMaximizeRecursion was reset by trying to maximize a fresh window.
+        auto surface2 = Test::createSurface();
+        auto shell2 = Test::createXdgToplevelSurface(surface2.get());
+        auto *window2 = Test::renderAndWaitForShown(surface2.get(), QSize(300, 200), Qt::cyan);
+        QVERIFY(window2);
+        window2->maximize(MaximizeFull);
+        QCOMPARE(window2->requestedMaximizeMode(), MaximizeFull);
+    }
+}
+
+void TestXdgShellWindow::testRestoreCompletionPublishedTriggerBAndC()
+{
+    // Trigger B: undecorated window whose floating size matches MaximizeArea size, tiled,
+    // committed as MaximizeFull, then explicitly restored. A plain commit before the restore
+    // configure ACK must NOT complete restoration while committed maximizeMode() is still MaximizeFull.
+    {
+        Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+        auto surface = Test::createSurface();
+        auto shell = Test::createXdgToplevelSurface(surface.get());
+        shell->set_app_id(QStringLiteral("org.example.trigger-b"));
+        QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+        QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::blue);
+        QVERIFY(window);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(1280, 1024), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        window->move(QPointF(0, 0));
+        const RectF floating = window->frameGeometry();
+        QCOMPARE(floating, RectF(0, 0, 1280, 1024));
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+        QObject provider;
+        const auto token = writer.registerProvider(&provider);
+        const auto id = window->internalId();
+        const QString key = QStringLiteral("org.example.trigger-b");
+        QVERIFY(writer.trackWindow(id, key));
+        QCOMPARE(writer.record(token, 1, {id, QRectF(floating), 1, TransientPlacementWriter::Origin::Manual}),
+                 TransientPlacementWriter::Result::Accepted);
+
+        TransientTileController controller;
+        auto *output = window->moveResizeOutput();
+        auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+        QCOMPARE(controller.createTree(workspace()->tileManager(output), desktop, RectF(0, 0, 0.5, 1)),
+                 TransientTileController::Result::Accepted);
+        const auto snap = writer.snapshot();
+        configureSpy.clear();
+        QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+                 TransientTileController::Result::Accepted);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+        QVERIFY(Test::waylandSync());
+
+        // Maximize while owned and commit MaximizeFull.
+        configureSpy.clear();
+        window->maximize(MaximizeFull);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(1280, 1024), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+
+        QSignalSpy completedSpy(window, &Window::transientRestorationCompleted);
+        configureSpy.clear();
+        toplevelSpy.clear();
+        QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+        QVERIFY(configureSpy.wait());
+        const quint32 restoreSerial = configureSpy.last().at(0).toUInt();
+        const QSize restoreSize = toplevelSpy.last().at(0).toSize();
+
+        // Plain commit before ACK: committed maximizeMode() is still MaximizeFull, so must NOT complete.
+        Test::render(surface.get(), QSize(1280, 1024), Qt::green);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+        QCOMPARE(completedSpy.count(), 0);
+        QVERIFY(window->m_transientOwnership && window->m_transientOwnership->restoreAttempt);
+
+        // Now ACK the restoration configure: modes clear and restoration completes once.
+        shell->xdgSurface()->ack_configure(restoreSerial);
+        Test::render(surface.get(), restoreSize, Qt::yellow);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+        QCOMPARE(completedSpy.count(), 1);
+        QVERIFY(!window->m_transientOwnership);
+        QCOMPARE(window->frameGeometry(), floating);
+    }
+
+    // Trigger C: exiting fullscreen on a decorated window with same client size must NOT take
+    // the synchronous fast path and corrupt m_clientGeometry while decoration() != nextDecoration().
+    {
+        Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+        auto surface = Test::createSurface();
+        auto shell = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+        auto deco = Test::createXdgToplevelDecorationV1(shell.get());
+        deco->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+        QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+        QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(600, 400), Qt::blue);
+        QVERIFY(window);
+        QVERIFY(window->decoration());
+
+        configureSpy.clear();
+        window->setFullScreen(true);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(1280, 1024), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QVERIFY(window->isFullScreen());
+        QVERIFY(!window->decoration());
+        QCOMPARE(window->clientSize(), QSizeF(1280, 1024));
+
+        // Exit fullscreen: nextDecoration() is created while committed decoration() is still nullptr.
+        // Request a frame whose client size equals the committed 1280x1024.
+        configureSpy.clear();
+        window->setFullScreen(false);
+        QVERIFY(window->nextDecoration());
+        QVERIFY(!window->decoration());
+        const QSizeF targetFrameSize = window->nextClientSizeToFrameSize(QSizeF(1280, 1024));
+        QVERIFY(targetFrameSize != QSizeF(1280, 1024));
+        window->moveResize(RectF(QPointF(0, 0), targetFrameSize));
+        // Synchronous fast path would have written targetFrameSize to m_frameGeometry and
+        // computed m_clientGeometry with committed decoration() == nullptr, corrupting clientSize().
+        QCOMPARE(window->clientSize(), QSizeF(1280, 1024));
+    }
+}
+
+void TestXdgShellWindow::testNestedPlainCommitDoesNotCompleteRestoration()
+{
+    Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get());
+    shell->set_app_id(QStringLiteral("org.example.nested-plain-commit"));
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(window);
+    QVERIFY(configureSpy.wait());
+    window->move(QPointF(500, 300));
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    const RectF floating = window->frameGeometry();
+    QCOMPARE(floating, RectF(500, 300, 300, 200));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    const QString key = QStringLiteral("org.example.nested-plain-commit");
+    QVERIFY(writer.trackWindow(id, key));
+    QCOMPARE(writer.record(token, 1, {id, QRectF(floating), 1, TransientPlacementWriter::Origin::Manual}),
+             TransientPlacementWriter::Result::Accepted);
+
+    TransientTileController controller;
+    auto *output = window->moveResizeOutput();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QCOMPARE(controller.createTree(workspace()->tileManager(output), desktop, RectF(0, 0, 0.5, 1)),
+             TransientTileController::Result::Accepted);
+    const auto snap = writer.snapshot();
+    configureSpy.clear();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+             TransientTileController::Result::Accepted);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    const RectF tiled = window->frameGeometry();
+    QVERIFY(tiled.topLeft() != floating.topLeft());
+
+    // Start explicit restoration (queued, not published, since tile size != floating size).
+    QSignalSpy completedSpy(window, &Window::transientRestorationCompleted);
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(configureSpy.wait());
+    const quint32 restoreSerial = configureSpy.last().at(0).toUInt();
+    auto *xdg = static_cast<XdgToplevelWindow *>(window);
+    QVERIFY(!xdg->m_configureEvents.isEmpty());
+    // Set a distinct scale on the restoration configure so targetScaleChanged fires before handleRoleCommit().
+    xdg->m_configureEvents.last()->scale = 2.0;
+
+    bool reentered = false;
+    QObject ctx;
+    connect(window, &Window::targetScaleChanged, &ctx, [&]() {
+        if (!reentered) {
+            reentered = true;
+            // Nested plain commit (no ACK) retires m_lastAcknowledgedConfigure while leaving
+            // m_lastContentOrigin == Restoration; it must NOT complete restoration at tiled.topLeft().
+            Q_EMIT window->surface()->committed();
+        }
+    });
+
+    shell->xdgSurface()->ack_configure(restoreSerial);
+    Test::render(surface.get(), QSize(300, 200), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(reentered);
+    // Inner commit had acknowledged == false and never moved frameGeometry() to floating.topLeft().
+    QVERIFY(window->frameGeometry().topLeft() != floating.topLeft());
+    QCOMPARE(completedSpy.count(), 0);
+    QVERIFY(window->m_transientOwnership && window->m_transientOwnership->restoreAttempt);
+}
+
+void TestXdgShellWindow::testFractionalScaleBoundaryRestoreAndOwnedExit_data()
+{
+    QTest::addColumn<qreal>("scale");
+    QTest::addColumn<QSize>("minHint");
+    QTest::addColumn<QSize>("maxHint");
+    QTest::addColumn<QSize>("initialClient");
+    QTest::addColumn<bool>("fromMaximized");
+
+    // minSize snapped down on width/height at 1.25, 4/3, 2.25; maxSize snapped up at 1.25, 4/3, 1.5, 1.75, 2.25.
+    QTest::newRow("125-min-w817-h221") << 1.25 << QSize(817, 221) << QSize() << QSize(817, 221) << false;
+    QTest::newRow("133-min-w817-akregator") << 4.0 / 3.0 << QSize(817, 220) << QSize() << QSize(817, 480) << false;
+    QTest::newRow("133-min-w817-from-maximized") << 4.0 / 3.0 << QSize(817, 220) << QSize() << QSize(817, 480) << true;
+    QTest::newRow("225-min-w817-h221") << 2.25 << QSize(817, 221) << QSize() << QSize(817, 221) << false;
+    QTest::newRow("125-max-w818-h222") << 1.25 << QSize(200, 200) << QSize(818, 222) << QSize(818, 222) << false;
+    QTest::newRow("133-max-w818") << 4.0 / 3.0 << QSize(200, 200) << QSize(818, 600) << QSize(818, 480) << false;
+    QTest::newRow("150-max-w817") << 1.5 << QSize(200, 200) << QSize(817, 600) << QSize(817, 480) << false;
+    QTest::newRow("175-max-w818") << 1.75 << QSize(200, 200) << QSize(818, 600) << QSize(818, 480) << false;
+    QTest::newRow("225-max-h222") << 2.25 << QSize(200, 200) << QSize(818, 222) << QSize(600, 222) << false;
+}
+
+void TestXdgShellWindow::testFractionalScaleBoundaryRestoreAndOwnedExit()
+{
+    QFETCH(qreal, scale);
+    QFETCH(QSize, minHint);
+    QFETCH(QSize, maxHint);
+    QFETCH(QSize, initialClient);
+    QFETCH(bool, fromMaximized);
+
+    Test::setOutputConfig({Test::OutputInfo{.geometry = Rect(0, 0, 1920, 1200), .scale = scale}});
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+    shell->set_app_id(QStringLiteral("org.kde.akregator.test.") + QString::fromLatin1(QTest::currentDataTag()));
+    shell->set_min_size(minHint.width(), minHint.height());
+    if (maxHint.isValid()) {
+        shell->set_max_size(maxHint.width(), maxHint.height());
+    }
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    auto *window = Test::renderAndWaitForShown(surface.get(), initialClient, Qt::blue);
+    QVERIFY(window);
+    if (configureSpy.count() > 1 || configureSpy.wait(50)) {
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), initialClient, Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+    const RectF floating = window->frameGeometry();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    const QString key = QStringLiteral("org.kde.akregator.test.") + QString::fromLatin1(QTest::currentDataTag());
+    QVERIFY(writer.trackWindow(id, key));
+    QCOMPARE(writer.record(token, 1, {id, scriptRecord(floating), 1, TransientPlacementWriter::Origin::Manual}),
+             TransientPlacementWriter::Result::Accepted);
+
+    // Choose a tile well inside [minHint, maxHint] so admission succeeds cleanly.
+    const RectF tileRelative = maxHint.isValid() ? RectF(0, 0, 0.25, 0.18) : RectF(0, 0, 0.6, 0.6);
+    TransientTileController controller;
+    auto *output = window->moveResizeOutput();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QCOMPARE(controller.createTree(workspace()->tileManager(output), desktop, tileRelative),
+             TransientTileController::Result::Accepted);
+    const auto snap = writer.snapshot();
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+             TransientTileController::Result::Accepted);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+
+    if (fromMaximized) {
+        configureSpy.clear();
+        toplevelSpy.clear();
+        window->maximize(MaximizeFull);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+    }
+
+    QSignalSpy completedSpy(window, &Window::transientRestorationCompleted);
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QCOMPARE(window->consumeExplicitUntileOrRestore(), Window::TransientRestoreConsumption::RestoreStarted);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    QSize commitSize = toplevelSpy.last().at(0).toSize();
+    if (commitSize.isEmpty()) {
+        commitSize = initialClient;
+    }
+    Test::render(surface.get(), commitSize, Qt::green);
+    QVERIFY(Test::waylandSync());
+
+    QCOMPARE(completedSpy.count(), 1);
+    QVERIFY2(exactFrame(window->frameGeometry(), floating), frameText(window->frameGeometry()).constData());
+    QCOMPARE(window->maximizeMode(), MaximizeRestore);
+
+    // Also verify ownedMaximizeFeasible / ownedFullScreenExitFeasible when the managed tile frame
+    // sits on the device-snapped hint boundary: maximize -> unmaximize must preserve ownership.
+    if (!fromMaximized) {
+        QCOMPARE(controller.clearTree(controller.generation()), TransientTileController::Result::Accepted);
+        // Re-admit to a tile whose fitted width matches the boundary size (temporary relaxed hints for admission,
+        // then tighten hints to exact client size so managed frame sits on the device-snapped limit).
+        shell->set_min_size(100, 100);
+        shell->set_max_size(0, 0);
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(Test::waylandSync());
+
+        const auto outputSize = output->geometryF().size();
+        const RectF boundaryRel(0, 0, std::min(1.0, (floating.width() + 12.0) / outputSize.width()),
+                                std::min(1.0, (floating.height() + 12.0) / outputSize.height()));
+        TransientTileController boundaryController;
+        QCOMPARE(boundaryController.createTree(workspace()->tileManager(output), desktop, boundaryRel),
+                 TransientTileController::Result::Accepted);
+        const auto snap2 = writer.snapshot();
+        configureSpy.clear();
+        toplevelSpy.clear();
+        QCOMPARE(boundaryController.admit(boundaryController.generation(), window, &writer, token, key, snap2.providerRevision, snap2.mapRevision),
+                 TransientTileController::Result::Accepted);
+        QVERIFY(configureSpy.wait());
+        const QSize tiledClient = toplevelSpy.last().at(0).toSize();
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), tiledClient, Qt::blue);
+        QVERIFY(Test::waylandSync());
+        const auto ownedGen = window->ownedTransientPlacementGeneration();
+        QVERIFY(ownedGen != 0);
+
+        // Set minSize or maxSize to the exact tiled client size so the snapped tile frame crosses it.
+        if (maxHint.isValid()) {
+            shell->set_max_size(tiledClient.width(), tiledClient.height());
+        } else {
+            shell->set_min_size(tiledClient.width(), tiledClient.height());
+        }
+        surface->commit(KWayland::Client::Surface::CommitFlag::None);
+        QVERIFY(Test::waylandSync());
+
+        configureSpy.clear();
+        toplevelSpy.clear();
+        window->maximize(MaximizeFull);
+        QVERIFY(configureSpy.wait());
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->ownedTransientPlacementGeneration(), ownedGen);
+
+        configureSpy.clear();
+        toplevelSpy.clear();
+        window->maximize(MaximizeRestore);
+        QVERIFY(configureSpy.wait());
+        QCOMPARE(window->ownedTransientPlacementGeneration(), ownedGen);
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(window->ownedTransientPlacementGeneration(), ownedGen);
+    }
+}
+
+void TestXdgShellWindow::testCrossScaleTransientFloatingImageMaxSize()
+{
+    Test::setOutputConfig({
+        Test::OutputInfo{.geometry = Rect(0, 0, 1920, 1200), .scale = 1.25},
+        Test::OutputInfo{.geometry = Rect(1920, 0, 1920, 1200), .scale = 2.0},
+    });
+    const auto outputs = workspace()->outputs();
+    QCOMPARE(outputs.size(), 2);
+    LogicalOutput *scale125 = outputs[0];
+    LogicalOutput *scale200 = outputs[1];
+
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+    shell->set_app_id(QStringLiteral("org.example.cross-scale-max"));
+    shell->set_min_size(200, 200);
+    shell->set_max_size(818, 600);
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(818, 500), Qt::blue);
+    QVERIFY(window);
+    window->move(QPointF(100, 100));
+    if (configureSpy.count() > 1 || configureSpy.wait(50)) {
+        shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(818, 500), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+    QCOMPARE(window->output(), scale125);
+    const RectF floating = window->frameGeometry();
+    QCOMPARE(floating.width(), 818.4);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    const QString key = QStringLiteral("org.example.cross-scale-max");
+    QVERIFY(writer.trackWindow(id, key));
+    QCOMPARE(writer.record(token, 1, {id, scriptRecord(floating), 1, TransientPlacementWriter::Origin::Manual}),
+             TransientPlacementWriter::Result::Accepted);
+
+    TransientTileController controller;
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(scale125);
+    QCOMPARE(controller.createTree(workspace()->tileManager(scale125), desktop, RectF(0, 0, 0.35, 0.4)),
+             TransientTileController::Result::Accepted);
+    const auto snap = writer.snapshot();
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+             TransientTileController::Result::Accepted);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+
+    // Transfer to the 200% output, releasing ownership into Restoring.
+    configureSpy.clear();
+    toplevelSpy.clear();
+    window->sendToOutput(scale200);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), toplevelSpy.last().at(0).toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(window->output(), scale200);
+
+    // On 200%, transientFloatingFrame() must project 818.4 -> 818.0 (clamped to maxSize),
+    // not leave the unreachable 818.4 that wedges settleReleasedTransientOwnership().
+    const RectF image = window->transientFloatingFrame();
+    QCOMPARE(image.width(), 818.0);
+
+    configureSpy.clear();
+    toplevelSpy.clear();
+    window->moveResize(image);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(818, 500), Qt::green);
+    QVERIFY(Test::waylandSync());
+
+    QCOMPARE(window->settleReleasedTransientOwnership(token), Window::TransientSettleResult::Settled);
+
+    // Imp-2: handleResizeRequested on a zero-extent frame must not store NaN/Inf in interactiveMoveOffset().
+    std::unique_ptr<KWayland::Client::Pointer> pointer(Test::waylandSeat()->createPointer());
+    QSignalSpy buttonSpy(pointer.get(), &KWayland::Client::Pointer::buttonStateChanged);
+    input()->pointer()->warp(window->frameGeometry().center());
+    QVERIFY(Test::waylandSync());
+    quint32 ts = 100;
+    Test::pointerButtonPressed(BTN_LEFT, ts++);
+    const auto releaseBtn = qScopeGuard([&]() {
+        Test::pointerButtonReleased(BTN_LEFT, ts++);
+    });
+    QVERIFY(buttonSpy.wait());
+    const quint32 grabSerial = buttonSpy.last().at(0).toUInt();
+    window->m_frameGeometry = RectF(100, 100, 0, 0);
+    shell->resize(*Test::waylandSeat(), grabSerial, Test::XdgToplevel::resize_edge_bottom_right);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(std::isfinite(window->interactiveMoveOffset().x()));
+    QVERIFY(std::isfinite(window->interactiveMoveOffset().y()));
+    if (window->isInteractiveMoveResize()) {
+        window->finishInteractiveMoveResize(false);
+    }
+}
+
+void TestXdgShellWindow::testConfigureDecorationSwitchDisconnectsOldAndClearsNullState()
+{
+    KConfigGroup decoGroup = kwinApp()->config()->group(QStringLiteral("org.kde.kdecoration2"));
+    const bool hadNoPlugin = decoGroup.hasKey(QStringLiteral("NoPlugin"));
+    const bool savedNoPlugin = decoGroup.readEntry(QStringLiteral("NoPlugin"), false);
+    const auto restoreDecoConfig = qScopeGuard([&]() {
+        if (hadNoPlugin) {
+            decoGroup.writeEntry(QStringLiteral("NoPlugin"), savedNoPlugin);
+        } else {
+            decoGroup.deleteEntry(QStringLiteral("NoPlugin"));
+        }
+        Q_EMIT workspace()->configChanged();
+    });
+
+    // Default Breeze plugin supports both Style::Titled and Style::Shadow.
+    QVERIFY(Decoration::DecorationBridge::supportedStyles().contains(KDecoration3::Style::Shadow));
+
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly);
+    auto deco = Test::createXdgToplevelDecorationV1(shell.get());
+    deco->set_mode(Test::XdgToplevelDecorationV1::mode_server_side);
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(window);
+    auto *xdg = static_cast<XdgToplevelWindow *>(window);
+    QVERIFY(window->decoration());
+    QCOMPARE(window->decoration()->style(), KDecoration3::Style::Titled);
+    KDecoration3::Decoration *oldDeco = window->decoration();
+
+    // Switch to Shadow while oldDeco is still committed as decoration().
+    window->setDecorationPolicy(DecorationPolicy::Shadow);
+    QVERIFY(xdg->m_nextDecoration);
+    QCOMPARE(xdg->m_nextDecoration->style(), KDecoration3::Style::Shadow);
+    QVERIFY(xdg->m_nextDecoration.get() != oldDeco);
+    QCOMPARE(window->decoration(), oldDeco);
+    const QMarginsF shadowBorders = xdg->m_nextDecorationState->borders();
+
+    // Emit nextStateChanged from the displaced Titled decoration with synthetic distinct borders.
+    auto fakeOldState = oldDeco->nextState()->clone();
+    fakeOldState->setBorders(QMarginsF(17, 43, 17, 17));
+    QVERIFY(fakeOldState->borders() != shadowBorders);
+    Q_EMIT oldDeco->nextStateChanged(fakeOldState);
+    QCOMPARE(xdg->m_nextDecorationState->borders(), shadowBorders);
+
+    // Disable the decoration plugin so createDecoration() returns nullptr; m_nextDecorationState must clear.
+    decoGroup.writeEntry(QStringLiteral("NoPlugin"), true);
+    Q_EMIT workspace()->configChanged();
+    QVERIFY(!Decoration::DecorationBridge::hasPlugin());
+    window->setDecorationPolicy(DecorationPolicy::Server);
+    QVERIFY(!xdg->m_nextDecoration);
+    QVERIFY(!xdg->m_nextDecorationState);
+}
+
+void TestXdgShellWindow::testUnmatchedAckPreservesLayoutOrigin()
+{
+    Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+    TilingFacade facade;
+    QVERIFY(facade.api);
+    QObject provider;
+    const QUuid token(facade.registerProvider(&provider));
+    QVERIFY(!token.isNull());
+
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get());
+    shell->set_app_id(QStringLiteral("org.example.unmatched-ack-layout"));
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(window);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(Test::waylandSync());
+
+    auto *output = window->moveResizeOutput();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const RectF targetFrame(40, 50, 500, 400);
+    QVariantMap reply;
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QVariantList entries{QVariantMap{{QStringLiteral("id"), window->internalId().toString()},
+                                     {QStringLiteral("frame"), QVariant::fromValue(targetFrame)}}};
+    QMetaObject::invokeMethod(facade.api, "applyWorkspaceLayoutDetailed", Q_RETURN_ARG(QVariantMap, reply),
+                              Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                              Q_ARG(QVariantList, entries), Q_ARG(bool, false), Q_ARG(QString, token.toString()));
+    QCOMPARE(reply.value(QStringLiteral("result")), int(TransientTileController::Result::Accepted));
+    const auto revision = reply.value(QStringLiteral("revision")).toULongLong();
+    QVERIFY(revision > 0);
+    QVERIFY(configureSpy.wait());
+    const quint32 layoutSerial = configureSpy.last().at(0).toUInt();
+
+    // State-only ACK (no buffer attached) establishes m_lastContentOrigin == WorkspaceLayout.
+    shell->xdgSurface()->ack_configure(layoutSerial);
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(Test::waylandSync());
+    auto *xdg = static_cast<XdgToplevelWindow *>(window);
+    QCOMPARE(xdg->m_lastContentOrigin.kind, Window::GeometryRequestOrigin::Kind::WorkspaceLayout);
+
+    // Subsequent buffer commit carries a bogus/stale ack_configure serial; must NOT wipe WorkspaceLayout origin.
+    shell->xdgSurface()->ack_configure(layoutSerial + 9999);
+    Test::render(surface.get(), QSize(500, 400), Qt::green);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(xdg->m_lastContentOrigin.kind, Window::GeometryRequestOrigin::Kind::WorkspaceLayout);
+    QCOMPARE(window->frameGeometry(), targetFrame);
+    int status = -1;
+    QVERIFY(QMetaObject::invokeMethod(facade.api, "workspaceLayoutStatus", Q_RETURN_ARG(int, status), Q_ARG(qulonglong, revision)));
+    QCOMPARE(status, 1);
+}
+
+void TestXdgShellWindow::testSuspendedStateOnlyAckPreservesOwnedAndStackResize()
+{
+    Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+    auto surface = Test::createSurface();
+    auto shell = Test::createXdgToplevelSurface(surface.get());
+    shell->set_app_id(QStringLiteral("org.example.suspended-owned-resize"));
+    QSignalSpy configureSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelSpy(shell.get(), &Test::XdgToplevel::configureRequested);
+    auto *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(window);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(300, 200), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    const RectF floating = window->frameGeometry();
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto id = window->internalId();
+    const QString key = QStringLiteral("org.example.suspended-owned-resize");
+    QVERIFY(writer.trackWindow(id, key));
+    QCOMPARE(writer.record(token, 1, {id, QRectF(floating), 1, TransientPlacementWriter::Origin::Manual}),
+             TransientPlacementWriter::Result::Accepted);
+
+    TransientTileController controller;
+    auto *output = window->moveResizeOutput();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QCOMPARE(controller.createTree(workspace()->tileManager(output), desktop, RectF(0, 0, 0.5, 1)),
+             TransientTileController::Result::Accepted);
+    const auto snap = writer.snapshot();
+    configureSpy.clear();
+    toplevelSpy.clear();
+    QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+             TransientTileController::Result::Accepted);
+    QVERIFY(configureSpy.wait());
+    const QSize admittedSize = toplevelSpy.last().at(0).toSize();
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    Test::render(surface.get(), admittedSize, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    const auto gen = window->ownedTransientPlacementGeneration();
+    QVERIFY(gen != 0);
+
+    // Suspend the window and settle its suspended configure with a state-only commit.
+    configureSpy.clear();
+    window->setSuspended(true);
+    QVERIFY(configureSpy.wait());
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(Test::waylandSync());
+
+    // Resize via OwnedGeometry while suspended.
+    const RectF resized(window->frameGeometry().topLeft(), QSizeF(admittedSize.width() - 120, admittedSize.height()));
+    configureSpy.clear();
+    toplevelSpy.clear();
+    const auto req = window->requestMoveResizeForOwnership(resized, Window::MoveResizeMode::MoveResize, window->makeTileAssignmentFence(), gen);
+    QCOMPARE(req.result.outcome, Window::AssignmentStepOutcome::AppliedCurrent);
+    QVERIFY(configureSpy.wait());
+    QCOMPARE(toplevelSpy.last().at(0).toSize(), resized.size().toSize());
+
+    // Suspended client ACKs with a state-only commit (no buffer attachment).
+    shell->xdgSurface()->ack_configure(configureSpy.last().at(0).toUInt());
+    surface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(window->frameGeometry().size(), QSizeF(admittedSize));
+    QCOMPARE(window->moveResizeGeometry(), resized);
+
+    // Resuming must re-configure the preserved resized width.
+    configureSpy.clear();
+    toplevelSpy.clear();
+    window->setSuspended(false);
+    QVERIFY(configureSpy.wait());
+    QCOMPARE(toplevelSpy.last().at(0).toSize(), resized.size().toSize());
 }
 
 int main(int argc, char *argv[])
