@@ -14,7 +14,7 @@ namespace KWin
 
 ScreenCastSource::ScreenCastSource()
     : m_renderDevice(Compositor::self()->primaryDevice())
-    , m_eglContext(m_renderDevice->eglContext())
+    , m_eglContext(m_renderDevice ? m_renderDevice->eglContext() : nullptr)
 {
 }
 

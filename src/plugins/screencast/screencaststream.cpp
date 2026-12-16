@@ -651,11 +651,17 @@ void ScreenCastStream::record(std::chrono::nanoseconds timestamp, Contents conte
             close();
             return;
         }
+        if (result.status == RenderResult::Status::FailedAfterStart) {
+            spa_data->chunk->flags = SPA_CHUNK_FLAG_CORRUPTED;
+            corruptHeader(spa_buffer);
+            pw_stream_return_buffer(m_pwStream, pwBuffer);
+            qCWarning(KWIN_SCREENCAST) << objectName() << "Failed to finish rendering frame, closing stream";
+            close();
+            return;
+        }
         if (result.status == RenderResult::Status::Finished) {
             damage = std::move(result.damage);
         }
-        // Keep the existing empty-damage handoff if painting had already started.
-        // Returning that buffer unused could bypass synchronization for GPU writes.
         bumpBufferAge(buffer);
         m_damageJournal.add(damage);
     }
@@ -669,7 +675,7 @@ void ScreenCastStream::record(std::chrono::nanoseconds timestamp, Contents conte
 
             auto dmabuf = static_cast<DmaBufScreenCastBuffer *>(buffer);
             dmabuf->synctimeline->moveInto(synctmeta->acquire_point, fence.takeFileDescriptor());
-        } else {
+        } else if (EglContext::currentContext() == context.get()) {
             // Implicit sync is broken on Nvidia and with llvmpipe
             if (context->glPlatform()->isNvidia() || context->isSoftwareRenderer()) {
                 glFinish();

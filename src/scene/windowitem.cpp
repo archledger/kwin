@@ -43,10 +43,26 @@ namespace KWin
 namespace
 {
 
+bool isValidLayoutRect(const RectF &rect)
+{
+    return std::isfinite(rect.x()) && std::isfinite(rect.y())
+        && std::isfinite(rect.width()) && std::isfinite(rect.height())
+        && rect.width() > 0 && rect.height() > 0;
+}
+
 QTransform layoutPaintTransform(const RectF &shown, const RectF &committed)
 {
-    return QTransform(shown.width() / committed.width(), 0, 0, shown.height() / committed.height(),
-                      shown.x() - committed.x(), shown.y() - committed.y());
+    if (!isValidLayoutRect(shown) || !isValidLayoutRect(committed)) {
+        return {};
+    }
+    const qreal sx = shown.width() / committed.width();
+    const qreal sy = shown.height() / committed.height();
+    const qreal dx = shown.x() - committed.x();
+    const qreal dy = shown.y() - committed.y();
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(dx) || !std::isfinite(dy)) {
+        return {};
+    }
+    return QTransform(sx, 0, 0, sy, dx, dy);
 }
 
 SceneView *primaryLayoutView(const WindowItem *item, const Window *window)
@@ -64,6 +80,14 @@ SceneView *primaryLayoutView(const WindowItem *item, const Window *window)
         return left->refreshRate() < right->refreshRate();
     });
     return it == relevant.end() ? nullptr : *it;
+}
+
+void scheduleLayoutFrame(WindowItem *item)
+{
+    item->windowContainer()->scheduleFrame();
+    if (auto *view = primaryLayoutView(item, item->window())) {
+        view->scheduleRepaint(item);
+    }
 }
 
 // Use the same output acknowledgement as Wayland presentation feedback. Predicted or
@@ -170,7 +194,8 @@ WindowItem::~WindowItem()
 
 bool WindowItem::canAnimateLayout() const
 {
-    return isVisible() && !m_window->isDeleted() && !m_window->isInteractiveMove()
+    return isVisible() && workspace()->dpmsState() == Workspace::DpmsState::On
+        && !m_window->isDeleted() && !m_window->isInteractiveMove()
         && !m_window->isInteractiveResize() && m_window->isOnCurrentDesktop()
         && m_window->isOnCurrentActivity() && !m_window->isMinimized()
         && !m_window->isHidden() && !m_window->isHiddenByShowDesktop()
@@ -184,17 +209,32 @@ void WindowItem::startLayoutTransition(const RectF &previous, const RectF &accep
 {
     const qreal factor = options->animationTimeFactor();
     if (!m_presentedLayoutFrame || !canAnimateLayout() || !std::isfinite(factor) || factor <= 0
-        || previous.isEmpty() || accepted.isEmpty()) {
+        || !isValidLayoutRect(previous) || !isValidLayoutRect(accepted)
+        || !isValidLayoutRect(*m_presentedLayoutFrame)) {
         finishLayoutTransition();
         return;
     }
-    // A single presentation timestamp cannot describe pixels on two outputs.
+    const auto *output = m_window->output();
+    if (!output) {
+        finishLayoutTransition();
+        return;
+    }
+    // A single presentation timestamp cannot describe pixels on two outputs, and
+    // off-viewport or cross-output shadow-shifted poses cannot reliably advance frames.
     if (workspace()->outputs().size() > 1) {
-        const auto *output = m_window->output();
-        if (!output || !output->geometryF().contains(*m_presentedLayoutFrame) || !output->geometryF().contains(accepted)) {
+        const RectF localBounds = boundingRect();
+        const QTransform fromTransform = layoutPaintTransform(*m_presentedLayoutFrame, accepted);
+        const RectF fromSceneBounds = fromTransform.mapRect(localBounds).translated(accepted.topLeft());
+        const RectF toSceneBounds = localBounds.translated(accepted.topLeft());
+        if (!output->geometryF().contains(*m_presentedLayoutFrame) || !output->geometryF().contains(accepted)
+            || workspace()->outputAt(fromSceneBounds.center()) != output
+            || workspace()->outputAt(toSceneBounds.center()) != output) {
             finishLayoutTransition();
             return;
         }
+    } else if (!output->geometryF().intersects(*m_presentedLayoutFrame) || !output->geometryF().intersects(accepted)) {
+        finishLayoutTransition();
+        return;
     }
     if (!m_layoutTransition && *m_presentedLayoutFrame == accepted) {
         return;
@@ -210,7 +250,7 @@ void WindowItem::startLayoutTransition(const RectF &previous, const RectF &accep
     // was prepared. That very paint must still use the last displayed pose.
     setTransform(layoutPaintTransform(*m_presentedLayoutFrame, accepted));
     m_paintedLayoutFrame = m_presentedLayoutFrame;
-    m_windowContainer->scheduleFrame();
+    scheduleLayoutFrame(this);
     updateLayoutInput();
 }
 
@@ -231,7 +271,7 @@ void WindowItem::updateLayoutInput()
 {
     const QPointer<Window> window(m_window);
     auto *seat = waylandServer()->seat();
-    if (auto *target = seat->dragSurface(); target && target->mainSurface() == window->surface()) {
+    if (auto *target = seat->dragSurface(); target && window && window->surface() && target->mainSurface() == window->surface()) {
         // The grab began with the displayed mapping. Keep its target when releasing the transform.
         QMatrix4x4 transformation;
         transformation.translate(-QVector3D(target->mapToMainSurface(QPointF())));
@@ -267,14 +307,31 @@ QTransform WindowItem::layoutTransitionInputTransform() const
     }
     const auto &shown = *m_presentedLayoutFrame;
     const RectF committed = m_window->frameGeometry();
+    if (!isValidLayoutRect(shown) || !isValidLayoutRect(committed)) {
+        return {};
+    }
     const qreal sx = committed.width() / shown.width();
     const qreal sy = committed.height() / shown.height();
-    return QTransform(sx, 0, 0, sy, committed.x() - shown.x() * sx, committed.y() - shown.y() * sy);
+    const qreal tx = committed.x() - shown.x() * sx;
+    const qreal ty = committed.y() - shown.y() * sy;
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(tx) || !std::isfinite(ty)) {
+        return {};
+    }
+    return QTransform(sx, 0, 0, sy, tx, ty);
 }
 
 void WindowItem::handlePrepareFrame(SceneView *view, std::chrono::nanoseconds timestamp)
 {
-    if (!m_layoutTransition || !view || view->logicalOutput() != m_window->output() || view != primaryLayoutView(this, m_window)) {
+    if (!m_layoutTransition || !view) {
+        return;
+    }
+    if (view->logicalOutput() != m_window->output()) {
+        if (view->backendOutput()) {
+            finishLayoutTransition();
+        }
+        return;
+    }
+    if (view != primaryLayoutView(this, m_window)) {
         return;
     }
     auto &motion = *m_layoutTransition;
@@ -331,7 +388,7 @@ void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, Outp
             }
             // Requests during prepare are ignored by the render loop.
             if (guard && guard->m_layoutTransition) {
-                guard->m_windowContainer->scheduleFrame();
+                scheduleLayoutFrame(guard);
             }
         }
     };
@@ -339,6 +396,7 @@ void WindowItem::handleFramePainted(SceneView *view, LogicalOutput *output, Outp
         if (guard && guard->m_layoutPresentationEpoch == epoch && guard->m_layoutTransition) {
             // Even if the transform reached its target, the output never showed this paint.
             guard->scheduleRepaint(guard->boundingRect());
+            scheduleLayoutFrame(guard);
         }
     };
     frame->addFeedback(std::make_shared<LayoutPresentationFeedback>(presented, dropped), {});
@@ -468,13 +526,13 @@ bool WindowItem::computeVisibility() const
 void WindowItem::updateVisibility()
 {
     const bool visible = computeVisibility();
-    if (!visible || m_window->isHidden() || m_window->isHiddenByShowDesktop() || m_window->isMinimized()) {
+    const bool dpmsOff = workspace()->dpmsState() != Workspace::DpmsState::On;
+    if (!visible || dpmsOff || m_window->isHidden() || m_window->isHiddenByShowDesktop() || m_window->isMinimized()) {
         finishLayoutTransition();
     }
     setVisible(visible);
 
     if (m_window->readyForPainting()) {
-        const bool dpmsOff = workspace()->dpmsState() != Workspace::DpmsState::On;
         m_window->setSuspended((!visible || dpmsOff) && !m_window->isOffscreenRendering());
     }
 }
@@ -483,6 +541,12 @@ void WindowItem::updateGeometry()
 {
     setPosition(m_window->pos());
     m_windowContainer->setSize(m_window->frameGeometry().size());
+    if (m_layoutTransition && m_window->frameGeometry() != m_layoutTransition->to) {
+        m_layoutTransition.reset();
+        m_paintedLayoutFrame.reset();
+        setTransform(QTransform());
+        updateLayoutInput();
+    }
 }
 
 void WindowItem::addSurfaceItemDamageConnects(Item *item)
