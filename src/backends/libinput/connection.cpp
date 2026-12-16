@@ -176,15 +176,19 @@ void Connection::handleEvent()
 {
     QMutexLocker locker(&m_mutex);
     const bool wasEmpty = m_eventQueue.empty();
+    bool sawNewDeviceAdded = false;
     do {
         m_input->dispatch();
         std::unique_ptr<Event> event = m_input->event();
         if (!event) {
             break;
         }
+        if (event->type() == LIBINPUT_EVENT_DEVICE_ADDED) {
+            sawNewDeviceAdded = true;
+        }
         m_eventQueue.push_back(std::move(event));
     } while (true);
-    if (wasEmpty && !m_eventQueue.empty()) {
+    if ((wasEmpty && !m_eventQueue.empty()) || (!m_inputReady && sawNewDeviceAdded)) {
         Q_EMIT eventsRead();
     }
 }
@@ -233,13 +237,17 @@ static QPointF tabletToolPosition(TabletToolEvent *event)
 {
 #ifndef KWIN_BUILD_TESTING
     if (event->device()->isMapToWorkspace()) {
-        return workspace()->geometry().topLeft() + event->transformedPosition(workspace()->geometry().size());
+        return workspace() ? workspace()->geometry().topLeft() + event->transformedPosition(workspace()->geometry().size()) : QPointF();
     } else {
         BackendOutput *backendOutput = event->device()->output();
         if (backendOutput) {
             return devicePointToGlobalPosition(event->transformedPosition(backendOutput->modeSize()), backendOutput);
         }
-        BackendOutput *output = workspace()->activeOutput()->backendOutput();
+        LogicalOutput *activeOutput = workspace() ? workspace()->activeOutput() : nullptr;
+        if (!activeOutput || !activeOutput->backendOutput()) {
+            return QPointF();
+        }
+        BackendOutput *output = activeOutput->backendOutput();
         return devicePointToGlobalPosition(event->transformedPosition(output->modeSize()), output);
     }
 #else
@@ -420,7 +428,7 @@ void Connection::processEvents()
             auto latestTime = pe->time();
             auto it = m_eventQueue.begin();
             while (it != m_eventQueue.end()) {
-                if ((*it)->type() == LIBINPUT_EVENT_POINTER_MOTION) {
+                if ((*it)->type() == LIBINPUT_EVENT_POINTER_MOTION && (*it)->device() == pe->device()) {
                     std::unique_ptr<PointerEvent> p{static_cast<PointerEvent *>(it->release())};
                     delta += p->delta();
                     deltaNonAccel += p->deltaUnaccelerated();
@@ -543,7 +551,7 @@ void Connection::processEvents()
         }
         case LIBINPUT_EVENT_TABLET_TOOL_AXIS: {
             auto *tte = static_cast<TabletToolEvent *>(event.get());
-            if (libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
+            if (tte->tool() && libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
                 tte->device()->setSupportsPressureRange(true);
                 libinput_tablet_tool_config_pressure_range_set(tte->tool(), tte->device()->pressureRangeMin(), tte->device()->pressureRangeMax());
             }
@@ -577,7 +585,7 @@ void Connection::processEvents()
         }
         case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {
             auto *tte = static_cast<TabletToolEvent *>(event.get());
-            if (libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
+            if (tte->tool() && libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
                 tte->device()->setSupportsPressureRange(true);
                 libinput_tablet_tool_config_pressure_range_set(tte->tool(), tte->device()->pressureRangeMin(), tte->device()->pressureRangeMax());
             }
@@ -595,7 +603,7 @@ void Connection::processEvents()
         }
         case LIBINPUT_EVENT_TABLET_TOOL_TIP: {
             auto *tte = static_cast<TabletToolEvent *>(event.get());
-            if (libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
+            if (tte->tool() && libinput_tablet_tool_config_pressure_range_is_available(tte->tool())) {
                 tte->device()->setSupportsPressureRange(true);
                 libinput_tablet_tool_config_pressure_range_set(tte->tool(), tte->device()->pressureRangeMin(), tte->device()->pressureRangeMax());
             }
