@@ -7,6 +7,7 @@
 #pragma once
 
 // KWayland
+#include "abstract_drop_handler.h"
 #include "seat.h"
 // Qt
 #include <QHash>
@@ -140,7 +141,7 @@ public:
         Mode mode = Mode::None;
         AbstractDataSource *source = nullptr;
         QPointer<SurfaceInterface> surface;
-        QList<AbstractDropHandler *> targets;
+        QList<QPointer<AbstractDropHandler>> targets;
         QPointer<DragAndDropIcon> dragIcon;
         QPointF position;
         QMatrix4x4 transformation;

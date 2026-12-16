@@ -159,6 +159,9 @@ void SeatInterfacePrivate::registerDataDevice(DataDeviceInterface *dataDevice)
     auto dataDeviceCleanup = [this, dataDevice] {
         dataDevices.removeOne(dataDevice);
         globalDataDevice.selections.removeOne(dataDevice);
+        drag.targets.removeIf([dataDevice](const QPointer<AbstractDropHandler> &target) {
+            return !target || target.data() == dataDevice;
+        });
     };
     QObject::connect(dataDevice, &QObject::destroyed, q, dataDeviceCleanup);
     QObject::connect(dataDevice, &DataDeviceInterface::selectionChanged, q, [this](DataSourceInterface *source, quint32 serial) {
@@ -192,24 +195,34 @@ void SeatInterface::endDrag()
     QObject::disconnect(d->drag.dragSourceDestroyConnection);
 
     const auto dragTargets = d->drag.targets;
-    AbstractDataSource *dragSource = d->drag.source;
-    const bool hasTarget = !dragTargets.isEmpty();
+    const QPointer<AbstractDataSource> dragSource = d->drag.source;
+    const bool hasTarget = d->drag.surface && std::ranges::any_of(dragTargets, [](const auto &target) {
+        return !target.isNull();
+    });
 
     if (dragSource) {
         if (hasTarget && dragSource->isAccepted() && dragSource->selectedDndAction() != DnDAction::None) {
             Q_EMIT dragDropped();
             for (const auto &target : dragTargets) {
-                target->drop();
+                if (target) {
+                    target->drop();
+                }
             }
-            dragSource->dropPerformed();
+            if (dragSource) {
+                dragSource->dropPerformed();
+            }
         } else {
             dragSource->dropPerformed();
-            dragSource->dndCancelled();
+            if (dragSource) {
+                dragSource->dndCancelled();
+            }
         }
     }
 
     for (const auto &target : dragTargets) {
-        target->updateDragTarget(nullptr, QPointF(), 0);
+        if (target) {
+            target->updateDragTarget(nullptr, QPointF(), 0);
+        }
     }
 
     d->drag = {};
@@ -223,11 +236,14 @@ void SeatInterface::cancelDrag()
     }
 
     QObject::disconnect(d->drag.dragSourceDestroyConnection);
+    const auto dragTargets = d->drag.targets;
     if (d->drag.source) {
         d->drag.source->dndCancelled();
     }
-    for (const auto &target : std::as_const(d->drag.targets)) {
-        target->updateDragTarget(nullptr, QPointF(), 0);
+    for (const auto &target : dragTargets) {
+        if (target) {
+            target->updateDragTarget(nullptr, QPointF(), 0);
+        }
     }
     d->drag = {};
     Q_EMIT dragEnded();
@@ -500,8 +516,10 @@ void SeatInterface::setTimestamp(std::chrono::microseconds time)
 
 void SeatInterface::dropTargetDestroyed()
 {
-    auto dropTarget = static_cast<AbstractDropHandler *>(sender());
-    d->drag.targets.removeOne(dropTarget);
+    const auto dropTarget = sender();
+    d->drag.targets.removeIf([dropTarget](const QPointer<AbstractDropHandler> &target) {
+        return !target || target.data() == dropTarget;
+    });
 }
 
 void SeatInterface::setDragTarget(AbstractDropHandler *dropTarget,
@@ -509,17 +527,19 @@ void SeatInterface::setDragTarget(AbstractDropHandler *dropTarget,
                                   const QPointF &globalPosition,
                                   const QMatrix4x4 &inputTransformation)
 {
-    if (surface == d->drag.surface) {
+    if (surface == d->drag.surface && (surface || d->drag.targets.isEmpty())) {
         if (surface) {
             d->drag.transformation = inputTransformation;
         }
         return;
     }
     const quint32 serial = d->display->nextSerial();
-    for (const auto &target : std::as_const(d->drag.targets)) {
-        target->updateDragTarget(nullptr, QPointF(), serial);
+    const auto oldTargets = std::exchange(d->drag.targets, {});
+    for (const auto &target : oldTargets) {
+        if (target) {
+            target->updateDragTarget(nullptr, QPointF(), serial);
+        }
     }
-    d->drag.targets.clear();
 
     if (surface) {
         const auto dataDevices = d->dataDevicesForSurface(surface);
@@ -538,8 +558,11 @@ void SeatInterface::setDragTarget(AbstractDropHandler *dropTarget,
         if (d->dragInhibitsPointer(d->globalPointer.focus.surface)) {
             notifyPointerLeave();
         }
-        for (const auto &target : std::as_const(d->drag.targets)) {
-            target->updateDragTarget(surface, globalPosition, serial);
+        const auto newTargets = d->drag.targets;
+        for (const auto &target : newTargets) {
+            if (target) {
+                target->updateDragTarget(surface, globalPosition, serial);
+            }
         }
     } else {
         d->drag.surface = nullptr;
@@ -554,8 +577,11 @@ QPointF SeatInterface::dragPosition() const
 void SeatInterface::notifyDragMotion(const QPointF &position)
 {
     d->drag.position = position;
-    for (const auto &target : std::as_const(d->drag.targets)) {
-        target->motion(position);
+    const auto dragTargets = d->drag.targets;
+    for (const auto &target : dragTargets) {
+        if (target) {
+            target->motion(position);
+        }
     }
     Q_EMIT dragMoved(position);
 }
@@ -1363,8 +1389,11 @@ bool SeatInterfacePrivate::startDrag(Drag::Mode mode, AbstractDataSource *dragSo
             q->notifyPointerLeave();
         }
         const quint32 serial = display->nextSerial();
-        for (const auto &target : std::as_const(drag.targets)) {
-            target->updateDragTarget(originSurface, drag.position, serial);
+        const auto dragTargets = drag.targets;
+        for (const auto &target : dragTargets) {
+            if (target) {
+                target->updateDragTarget(originSurface, drag.position, serial);
+            }
         }
     }
     Q_EMIT q->dragStarted();
