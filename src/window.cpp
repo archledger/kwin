@@ -284,7 +284,9 @@ void Window::setOutput(LogicalOutput *output)
         LogicalOutput *oldOutput = m_output;
         m_output = output;
         m_placementContinuationRevision = nextAssociationChange(m_placementContinuationRevision);
-        Q_EMIT outputChanged(oldOutput);
+        if (!isDeleted()) {
+            Q_EMIT outputChanged(oldOutput);
+        }
     }
 }
 
@@ -4138,13 +4140,13 @@ void Window::setMoveResizeOutputInternal(LogicalOutput *output, AssignmentGeomet
         if (sync) {
             sync->result.checkpoint.reset(new TileAssignmentFence(*this));
         }
-        if (output) {
+        if (output && !isDeleted()) {
             connect(output, &LogicalOutput::scaleChanged, this, &Window::updateNextTargetScale);
             connect(output, &LogicalOutput::transformChanged, this, &Window::updatePreferredBufferTransform);
             connect(output, &LogicalOutput::blendingColorChanged, this, &Window::updatePreferredColorDescription);
         }
     }
-    if (!m_moveResizeOutput) {
+    if (!m_moveResizeOutput || isDeleted()) {
         setOutputPropertiesPending(false, sync);
         return;
     }
@@ -5489,6 +5491,14 @@ Window::ConfigurePlacementPolicy Window::configurePlacementPolicy(const Geometry
         // Late automatic content may arrive, but the newer request has placement authority.
         return ConfigurePlacementPolicy::ContentOnly;
     }
+    if (origin.kind == GeometryRequestOrigin::Kind::OwnedGeometry
+        && origin != m_geometryRequestOrigin
+        && (!m_transientOwnership || m_transientOwnership->phase != TransientOwnershipPhase::Owned
+            || m_transientOwnership->generation != origin.authority.ownership.generation)) {
+        // Once ownership has ended or moved to another generation, a stale pre-release
+        // OwnedGeometry configure must not relocate the window over a newer request.
+        return ConfigurePlacementPolicy::ContentOnly;
+    }
     if (!m_transientOwnership || !m_transientOwnership->restoreAttempt) {
         // Preserve ordinary and owned behavior outside explicit restoration. A lost restore
         // record must not turn its old request into ordinary placement authority.
@@ -5659,7 +5669,7 @@ Window::AssignmentGeometryRequest Window::requestTransientRestore(TransientResto
         m_transientOwnership->restoreAttempt->requestReturned = true;
         if (m_transientOwnership->restoreAttempt->publishedWithoutConfigure) {
             const auto &settled = m_transientOwnership->restoreAttempt->settledConfigure;
-            scheduleTransientRestoreConfigure(settled && settled == settledConfigureStamp());
+            scheduleTransientRestoreConfigure(settled && settled == settledConfigureStamp() && canPlainCommitCompleteTransientRestoration());
         }
     }
     return request;
@@ -5720,6 +5730,7 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
         if (!m_transientOwnership->restoreAttempt->publishedWithoutConfigure
             || m_transientOwnership->restoreAttempt->stage != TransientRestoreStage::Returned
             || !settled || settled != settledConfigureStamp()
+            || !canPlainCommitCompleteTransientRestoration()
             || !transientRestoreRequestIsCurrent(m_transientOwnership->generation, m_transientOwnership->restoreAttempt->sequence)) {
             return false;
         }
@@ -5751,6 +5762,11 @@ bool Window::completeTransientRestoration(const GeometryRequestOrigin &origin)
 std::optional<quint64> Window::settledConfigureStamp() const
 {
     return 0;
+}
+
+bool Window::canPlainCommitCompleteTransientRestoration() const
+{
+    return true;
 }
 
 void Window::scheduleTransientRestoreConfigure(bool plainCommitCanComplete)
@@ -6295,31 +6311,46 @@ void Window::sendToOutput(LogicalOutput *newOutput)
         if (isDeleted() || m_requestedTile || geometryRequestGeneration() != generation) {
             return;
         }
-        // The released record's floating frame follows the transfer (NT06): the same area
-        // translation the window's own geometry gets below, applied once, so a later explicit
-        // restore returns to the translated floating position on the destination.
-        rebaseTransientFloatingOnOutputTransfer(oldScreenArea, screenArea);
     } else {
         Tile *newTile = destinationManager->quickTile(requestedQuickTileMode());
         if (newTile) {
             newTile->manage(this);
+            if (isDeleted()) {
+                return;
+            }
         }
     }
+    // Any released (Restoring) record's floating frame follows the transfer (NT06), whether it was
+    // detached just now, released earlier, or quick-tiled on the source output.
+    rebaseTransientFloatingOnOutputTransfer(oldScreenArea, screenArea);
 
     RectF newGeom = moveToArea(oldGeom, oldScreenArea, screenArea);
     newGeom = ensureSpecialStateGeometry(newGeom);
     moveResize(newGeom);
+    if (isDeleted()) {
+        return;
+    }
 
     // move geometry restores to the new output as well
     setFullscreenGeometryRestore(moveToArea(m_fullscreenGeometryRestore, oldScreenArea, screenArea));
+    if (isDeleted()) {
+        return;
+    }
     setGeometryRestore(moveToArea(m_maximizeGeometryRestore, oldScreenArea, screenArea));
+    if (isDeleted()) {
+        return;
+    }
 
     auto tso = workspace()->ensureStackingOrder(transients());
     for (auto it = tso.constBegin(), end = tso.constEnd(); it != end; ++it) {
         (*it)->sendToOutput(newOutput);
     }
-    updateWindowRules(Rules::Screen);
-    finishInteractiveOutputChange(oldOutput);
+    if (!isDeleted()) {
+        updateWindowRules(Rules::Screen);
+        if (!isDeleted()) {
+            finishInteractiveOutputChange(oldOutput);
+        }
+    }
 }
 
 void Window::checkWorkspacePosition(RectF oldGeometry, LogicalOutput *oldOutput)
@@ -6328,6 +6359,10 @@ void Window::checkWorkspacePosition(RectF oldGeometry, LogicalOutput *oldOutput)
         qCWarning(KWIN_CORE) << "Window::checkWorkspacePosition: called for a closed window. Consider this a bug";
         return;
     }
+    ref();
+    const auto lifetime = qScopeGuard([this]() {
+        unref();
+    });
     // The decision is read-only; this wrapper keeps the legacy writes and their order: the special
     // branch moves first and moves the restore fields afterwards, and an ordinary rectangle is
     // requested publicly even when it equals the current one (the request records intent).
@@ -6337,7 +6372,13 @@ void Window::checkWorkspacePosition(RectF oldGeometry, LogicalOutput *oldOutput)
         return;
     case WorkspacePositionDecision::Kind::LegacySpecial:
         moveResize(ensureSpecialStateGeometry(decision.geometry));
+        if (isDeleted()) {
+            return;
+        }
         setFullscreenGeometryRestore(moveToArea(m_fullscreenGeometryRestore, decision.oldScreenArea, decision.screenArea));
+        if (isDeleted()) {
+            return;
+        }
         setGeometryRestore(moveToArea(m_maximizeGeometryRestore, decision.oldScreenArea, decision.screenArea));
         break;
     case WorkspacePositionDecision::Kind::Geometry:

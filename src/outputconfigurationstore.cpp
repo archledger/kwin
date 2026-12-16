@@ -480,9 +480,11 @@ OutputConfiguration OutputConfigurationStore::setupToConfig(Setup *setup, const 
             }
         }
         if (!effectiveMode) {
-            effectiveMode = chooseMode(output)->modeline();
-            qCDebug(KWIN_OUTPUT_CONFIG, "Chose new mode for output %s: %dx%d@%u",
-                    qPrintable(state.edidIdentifier), effectiveMode->size().width(), effectiveMode->size().height(), effectiveMode->refreshRate());
+            if (const auto chosen = chooseMode(output)) {
+                effectiveMode = chosen->modeline();
+                qCDebug(KWIN_OUTPUT_CONFIG, "Chose new mode for output %s: %dx%d@%u",
+                        qPrintable(state.edidIdentifier), effectiveMode->size().width(), effectiveMode->size().height(), effectiveMode->refreshRate());
+            }
         }
 
         // whoever manages the scale of these outputs sets it, not the stored configuration
@@ -492,7 +494,7 @@ OutputConfiguration OutputConfigurationStore::setupToConfig(Setup *setup, const 
             .currentMode = effectiveMode,
             .desiredMode = state.mode,
             .customModes = state.customModes,
-            .enabled = setupState.enabled,
+            .enabled = setupState.enabled && effectiveMode.has_value(),
             .pos = setupState.position,
             .scale = scaleSetting,
             .scaleSetting = scaleSetting,
@@ -739,7 +741,9 @@ OutputConfiguration OutputConfigurationStore::generateConfig(const QList<Backend
             }
         }
         if (!modeline) {
-            modeline = chooseMode(output)->modeline();
+            if (const auto chosen = chooseMode(output)) {
+                modeline = chosen->modeline();
+            }
         }
 
         const bool externalScale = output->capabilities() & BackendOutput::Capability::ExternallyManagedScale;
@@ -748,11 +752,11 @@ OutputConfiguration OutputConfigurationStore::generateConfig(const QList<Backend
             .currentMode = modeline,
             .desiredMode = modeline,
             .customModes = existingData.customModes,
-            .enabled = setupState ? setupState->enabled : enable,
+            .enabled = modeline ? (setupState ? setupState->enabled : enable) : false,
             .pos = setupState ? setupState->position : rightMostPosition,
             // kscreen scale is unreliable because it gets overwritten with the value 1 on Xorg,
             // and we don't know if it's from Xorg or the 5.27 Wayland session... so just ignore it
-            .scaleSetting = externalScale ? output->scaleSetting() : existingData.scaleSetting.value_or(chooseScale(output, modeline->size())),
+            .scaleSetting = externalScale ? output->scaleSetting() : existingData.scaleSetting.value_or(modeline ? chooseScale(output, modeline->size()) : 1.0),
             .transform = existingData.transform.value_or(kscreenChangeSet.transform.value_or(output->panelOrientation())),
             .manualTransform = existingData.manualTransform.value_or(kscreenChangeSet.transform.value_or(output->panelOrientation())),
             .overscan = existingData.overscan.value_or(kscreenChangeSet.overscan.value_or(0)),
@@ -788,7 +792,7 @@ OutputConfiguration OutputConfigurationStore::generateConfig(const QList<Backend
         } else {
             priority++;
         }
-        if (*changeset->enabled) {
+        if (*changeset->enabled && modeline) {
             const auto modeSize = changeset->transform->map(modeline->size());
             const QPoint topRight = QPoint(std::ceil(changeset->pos->x() + modeSize.width() / *changeset->scaleSetting), changeset->pos->y());
             if (topRight.x() > rightMostPosition.x() || (topRight.x() == rightMostPosition.x() && topRight.y() < rightMostPosition.y())) {
@@ -812,6 +816,9 @@ std::shared_ptr<OutputMode> OutputConfigurationStore::chooseMode(BackendOutput *
     };
 
     const auto modes = output->modes();
+    if (modes.empty()) {
+        return nullptr;
+    }
     auto notPotentiallyBroken = modes | std::ranges::views::filter([](const auto &mode) {
         // generated modes aren't guaranteed to work, so don't choose one as the default
         return !mode->isRemoved() && !(mode->flags() & OutputModeline::Flag::Generated);

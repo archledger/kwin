@@ -1164,7 +1164,9 @@ void X11Window::createDecorationInternal(KDecoration3::Style style, bool force, 
         // transition are recorded reactions, not legacy writes. (Its initial state, applied below,
         // precedes the border hook and notifies nothing.)
         recorder->decoration = installed;
-        recorder->sequence.push_back(DecorationReactionRecorder::Reaction::Created);
+        if (installed) {
+            recorder->sequence.push_back(DecorationReactionRecorder::Reaction::Created);
+        }
     }
     if (decoration) {
         decoration->apply(decoration->nextState()->clone());
@@ -1187,8 +1189,8 @@ void X11Window::createDecorationInternal(KDecoration3::Style style, bool force, 
             updateFrameExtents();
         });
 
-        connect(decoration.get(), &KDecoration3::Decoration::nextStateChanged, this, [this](auto state) {
-            if (!isDeleted()) {
+        connect(decoration.get(), &KDecoration3::Decoration::nextStateChanged, this, [this, installed](auto state) {
+            if (!isDeleted() && m_decoration.decoration.get() == installed) {
                 m_decoration.decoration->apply(state->clone());
             }
         });
@@ -1203,15 +1205,16 @@ void X11Window::createDecorationInternal(KDecoration3::Style style, bool force, 
     // The installation reports the incarnation's generation at its commit, before any observer
     // runs, and (guarded) withholds its final notification once that incarnation is gone.
     quint64 installedGeneration = 0;
-    const bool installationCurrent = installDecoration(std::move(decoration), recorder != nullptr, &installedGeneration);
+    const bool installationCurrent = installDecoration(std::move(decoration), recorder != nullptr,
+                                                       recorder ? &recorder->generation : &installedGeneration);
     if (recorder) {
-        recorder->generation = installedGeneration;
+        const quint64 committedGeneration = recorder->generation;
         // The installation's obligations. Its frame extents are the operation's from here, whatever
         // the geometry's outcome. Its shadow is its own: updated while it is the current
         // incarnation, whatever the operation's state (a replacement's own installation covers the
         // newer one).
         recorder->extentsPending = true;
-        if (!installationCurrent || isDeleted() || m_decorationGeneration != installedGeneration) {
+        if (!installationCurrent || isDeleted() || m_decorationGeneration != committedGeneration) {
             return;
         }
         updateShadow();
@@ -3122,6 +3125,21 @@ xcb_res_query_client_ids_cookie_t X11Window::fetchPid() const
     return cookie;
 }
 
+std::optional<pid_t> X11Window::parseLocalClientPid(const xcb_res_query_client_ids_reply_t *clientIds)
+{
+    if (!clientIds) {
+        return std::nullopt;
+    }
+    for (xcb_res_client_id_value_iterator_t it = xcb_res_query_client_ids_ids_iterator(clientIds);
+         it.rem > 0;
+         xcb_res_client_id_value_next(&it)) {
+        if ((it.data->spec.mask & XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID) && xcb_res_client_id_value_value_length(it.data) > 0) {
+            return *xcb_res_client_id_value_value(it.data);
+        }
+    }
+    return std::nullopt;
+}
+
 void X11Window::readPid(xcb_res_query_client_ids_cookie_t cookie)
 {
     if (!cookie.sequence) {
@@ -3129,18 +3147,13 @@ void X11Window::readPid(xcb_res_query_client_ids_cookie_t cookie)
     }
 
     if (auto clientIds = xcb_res_query_client_ids_reply(kwinApp()->x11Connection(), cookie, nullptr)) {
-        xcb_res_client_id_value_iterator_t it = xcb_res_query_client_ids_ids_iterator(clientIds);
-        while (it.rem > 0) {
-            if ((it.data->spec.mask & XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID) && xcb_res_client_id_value_value_length(it.data) > 0) {
-                m_pid = *xcb_res_client_id_value_value(it.data);
+        if (const auto pid = parseLocalClientPid(clientIds)) {
+            m_pid = *pid;
 
-                const QFileInfo fileInfo(executablePathFromPid(m_pid));
-                if (fileInfo.exists()) {
-                    const QString executableFileName = fileInfo.fileName();
-                    setExecutableName(executableFileName);
-                }
-
-                break;
+            const QFileInfo fileInfo(executablePathFromPid(m_pid));
+            if (fileInfo.exists()) {
+                const QString executableFileName = fileInfo.fileName();
+                setExecutableName(executableFileName);
             }
         }
         free(clientIds);

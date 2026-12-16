@@ -86,6 +86,7 @@ public:
     RegionF shapeRegion() const;
 
     pid_t pid() const override;
+    static std::optional<pid_t> parseLocalClientPid(const xcb_res_query_client_ids_reply_t *clientIds);
     QString windowRole() const override;
 
     bool isTransient() const override;
