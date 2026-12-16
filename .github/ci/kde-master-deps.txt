@@ -7,9 +7,11 @@
 # as Fedora's own package does (rpm's %cmake_kf6) and installs it over Fedora's.
 #
 # kglobalacceld: KWin master 01a35d1f15 (2026-11-13, "Provide activation tokens to global
-# shortcuts") calls KGlobalAccelD::setActivationTokenCreator, which this commit adds.
-kglobalacceld 2795d026a61b3c539c1b90c9035846b84ef31619
-# KDecoration at KWin master 3040ab8b49 supplies Decoration::shadowOpacity and its changed signal.
-kdecoration 694d746eff7a70cac0a55c83360364135ef14c64
-# Plasma window management supplies the newer resource_class and movable_across_screens protocol values.
-plasma-wayland-protocols cd65734cccdf2c60b2e446b0e6416400e697755d
+# shortcuts") calls KGlobalAccelD::setActivationTokenCreator; pinned to 2026-12-16 master.
+kglobalacceld 48a2e7eaacadd016051b774bbdcce84bfd1c2c9c
+# KDecoration at KWin master 739ca8e8c1 supplies DecoratedWindowPrivateV5::tag() and
+# DecoratedWindow::tagChanged (on top of Decoration::shadowOpacity from 3040ab8b49).
+kdecoration 04901a9d58513958cea6ac65a99d07a525a11d89
+# Plasma window management supplies the newer resource_class and movable_across_screens protocol values;
+# pinned to 2026-12-16 master.
+plasma-wayland-protocols 81f22d75443d225e50d797f3888e2a6a3c308331

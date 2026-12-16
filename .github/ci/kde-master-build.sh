@@ -19,7 +19,10 @@ while read -r repo commit rest; do
         exit 1
     fi
 done <<<"$deps"
-dnf -y --setopt=install_weak_deps=False install git-core
+# git-core fetches the pinned repos; glslc compiles KWin master's Vulkan compute shaders
+# (af263197b7); mesa-vulkan-drivers provides lavapipe so KWin's software device has Vulkan
+# for buffer downloads (OutputChangesTest::testMirrorNormalDisplay, bdd043885f).
+dnf -y --setopt=install_weak_deps=False install git-core glslc mesa-vulkan-drivers
 while read -r repo _; do
     dnf -y --setopt=install_weak_deps=False builddep --enablerepo=fedora-source --enablerepo=updates-source "$repo"
 done <<<"$deps"
