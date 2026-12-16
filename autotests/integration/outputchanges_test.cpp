@@ -249,7 +249,7 @@ void OutputChangesTest::testWindowSticksToOutputAfterOutputIsDisabled()
 
 void OutputChangesTest::testOffscreenFramesFollowWindowToEnabledOutput()
 {
-    const auto outputs = kwinApp()->outputBackend()->outputs();
+    const auto outputs = workspace()->backendOutputs();
     const auto surface = Test::createSurface();
     const auto shellSurface = Test::createXdgToplevelSurface(surface.get());
     auto *window = Test::renderAndWaitForShown(surface.get(), QSize(100, 50), Qt::blue);
@@ -749,7 +749,7 @@ void OutputChangesTest::testTransientOwnedWindowRestoredAfterEnablingOutput()
     // window had before the ownership - never the automatic tile rectangle, whether the client
     // is settled in the tile or a restoration is in flight.
     QFETCH(bool, restorationPending);
-    const auto outputs = kwinApp()->outputBackend()->outputs();
+    const auto outputs = workspace()->backendOutputs();
 
     std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
     std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
@@ -883,7 +883,7 @@ void OutputChangesTest::testStackPlacementOutputHistory()
     const bool lateCommit = scenario == StackHistoryScenario::LateCommit;
     const bool moveBeforeCommit = scenario == StackHistoryScenario::MoveBeforeCommit;
     const bool resizeBeforeCommit = scenario == StackHistoryScenario::ResizeBeforeCommit;
-    const auto outputs = kwinApp()->outputBackend()->outputs();
+    const auto outputs = workspace()->backendOutputs();
     QCOMPARE(outputs.size(), 2);
     const auto bothOutputsKey = workspace()->outputLayoutId();
     const RectF floating(42, 67, 420, 300);

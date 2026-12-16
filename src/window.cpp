@@ -6885,7 +6885,7 @@ LogicalOutput *Window::updateOffscreenFrameCallbackTimer()
         frameOutput = output();
     }
     BackendOutput *backend = frameOutput ? frameOutput->backendOutput() : nullptr;
-    if (backend && !backend->isPlaceholder() && !kwinApp()->outputBackend()->outputs().contains(backend)) {
+    if (backend && !backend->isPlaceholder() && !workspace()->backendOutputs().contains(backend)) {
         backend = nullptr;
     }
     observeOffscreenFrameCallbackBackend(backend);

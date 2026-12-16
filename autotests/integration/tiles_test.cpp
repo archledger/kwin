@@ -4756,6 +4756,7 @@ void TilesTest::transientControllerRevocation()
     auto manager = std::make_unique<TileManager>(m_output);
     auto controller = std::make_unique<TransientTileController>();
     auto desktop = VirtualDesktopManager::self()->desktops().constLast();
+    manager->addDesktop(desktop);
     QCOMPARE(controller->createTree(manager.get(), desktop, RectF(0, 0, 0.5, 1)), Result::Accepted);
     auto tile = controller->tile();
     QPointer<Tile> oldRoot = controller->rootTile();
@@ -4846,6 +4847,7 @@ void TilesTest::transientControllerConstructionContext()
     auto manager = std::make_unique<TileManager>(m_output);
     auto controller = std::make_unique<TransientTileController>();
     auto desktop = VirtualDesktopManager::self()->desktops().constLast();
+    manager->addDesktop(desktop);
     bool destroyed = false;
     ChildEventFilter filter;
     filter.childAdded = [&](QObject *object, QObject *) {
@@ -4916,6 +4918,7 @@ void TilesTest::transientControllerUnpublishedRootCleanup()
 {
     using Result = TransientTileController::Result;
     auto manager = std::make_unique<TileManager>(m_output);
+    manager->addDesktop(m_rootTile->desktop());
     auto controller = std::make_unique<TransientTileController>();
     bool invalidated = false;
     ChildEventFilter filter;
@@ -4999,6 +5002,7 @@ void TilesTest::transientReleaseAfterClosedRegistration()
     auto output = workspace()->outputs().constLast();
     auto manager = std::make_unique<TileManager>(output);
     auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    manager->addDesktop(desktop);
     RootTile *manualRoot = manager->rootTile(desktop);
     QVERIFY(manualRoot && !manualRoot->isTransient());
     const int manualChildren = manualRoot->childCount();

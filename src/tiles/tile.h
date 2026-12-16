@@ -128,6 +128,7 @@ public:
     Q_ENUM(SplitOption)
 
     explicit Tile(TileManager *tiling, Tile *parentItem = nullptr);
+    ~Tile() override;
 
     VirtualDesktop *desktop() const;
     TileManager *manager() const;

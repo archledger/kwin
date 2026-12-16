@@ -115,7 +115,7 @@ void TabletModeStartupTest::initTestCase()
         input()->addInputDevice(&m_switch);
         m_registered = true;
 
-        auto virtualBackend = qobject_cast<VirtualBackend *>(kwinApp()->outputBackend());
+        auto virtualBackend = kwinApp()->virtualBackend();
         QVERIFY(virtualBackend);
         virtualBackend->setVirtualOutputs({VirtualBackend::OutputInfo{.size = QSize(1280, 1024)}});
         const auto outputs = virtualBackend->outputs();

@@ -415,10 +415,12 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
 
         const QSizeF roundedCommittedClientSize = surface()->snappedSize(clientSize());
 
-        auto anyResizeSinceCommit = [this]() -> bool {
+        const auto anyResizeSinceCommit = [this]() -> bool {
             const QSizeF committedFrameSize = frameGeometry().size();
-            for (const auto &configureEvent : m_configureEvents) {
-                if (configureEvent->bounds.size() != committedFrameSize) {
+            const qreal scale = std::max(targetScale(), nextTargetScale());
+            for (const XdgSurfaceConfigure *configureEvent : std::as_const(m_configureEvents)) {
+                if (scale > 0 ? !samePixels(configureEvent->bounds.size(), committedFrameSize, scale)
+                              : configureEvent->bounds.size() != committedFrameSize) {
                     return true;
                 }
             }
@@ -426,13 +428,18 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
         };
 
         geometryResizeSubmitted(generation);
-        if (roundedRequestedClientSize == roundedCommittedClientSize && !anyResizeSinceCommit()) {
+        const bool resizePending = anyResizeSinceCommit();
+        if (roundedRequestedClientSize == roundedCommittedClientSize && (guarded || !resizePending)) {
             const RectF snappedRect = RectF(rect.topLeft(), nextClientSizeToFrameSize(snapToPixels(roundedCommittedClientSize, nextTargetScale())));
             const RectF target = m_configureGravity.apply(snappedRect, rect);
             const RectF previousFrame = m_frameGeometry;
             const auto previousUpdate = m_geometryUpdateGeneration;
             if (guarded) {
-                refreshStackContentOrigin();
+                if (resizePending) {
+                    scheduleConfigure();
+                } else {
+                    refreshStackContentOrigin();
+                }
                 publishForAssignment(target, *guarded);
             } else {
                 // The request is resolved here, with no configure and nothing for the client to

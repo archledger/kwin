@@ -62,6 +62,44 @@ Tile::Tile(TileManager *tiling, Tile *parent, Type type)
     connect(Workspace::self(), &Workspace::windowRemoved, this, &Tile::unmanage);
 }
 
+Tile::~Tile()
+{
+    for (auto *t : std::as_const(m_children)) {
+        // Prevents access upon child tiles destruction
+        t->m_parentTile = nullptr;
+    }
+    if (m_parentTile) {
+        m_parentTile->removeChild(this);
+        m_parentTile = nullptr;
+    }
+
+    if (isTransient()) {
+        // The controller must detach members before destruction, never reassign them manually.
+        Q_ASSERT(m_windows.isEmpty());
+        return;
+    }
+
+    if (m_tiling->tearingDown()) {
+        return;
+    }
+
+    auto windows = m_windows;
+    for (auto *w : windows) {
+        if (m_quickTileMode != QuickTileFlag::Custom) {
+            unmanage(w);
+        } else {
+            Tile *tile = nullptr;
+            if (RootTile *root = m_tiling->rootTile(m_desktop)) {
+                tile = root->pick(w->moveResizeGeometry().center());
+            }
+            unmanage(w);
+            if (tile) {
+                tile->manage(w);
+            }
+        }
+    }
+}
+
 VirtualDesktop *Tile::desktop() const
 {
     return m_desktop;
@@ -283,6 +321,10 @@ bool Tile::isLayout() const
 
 bool Tile::canBeRemovedOnEmpty() const
 {
+    if (isTransient() || (m_parentTile && m_parentTile->isTransient())) {
+        return false;
+    }
+
     if (m_persistent) {
         return false;
     }
@@ -1481,7 +1523,7 @@ Tile *Tile::previousSibling() const
 
 void Tile::upgradeLayout(LayoutDirection dir)
 {
-    if (m_layoutDirection == dir) {
+    if (isTransient() || (m_parentTile && m_parentTile->isTransient()) || m_layoutDirection == dir) {
         return;
     }
 
@@ -1698,6 +1740,9 @@ bool Tile::isPersistent() const
 
 void Tile::setPersistent(bool persistent)
 {
+    if (isTransient()) {
+        return;
+    }
     m_persistent = persistent;
 }
 

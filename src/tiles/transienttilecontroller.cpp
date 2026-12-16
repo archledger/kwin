@@ -98,6 +98,7 @@ public:
         if (m_controller) {
             m_controller->nodeAboutToBeDestroyed(this);
         }
+        Q_ASSERT(m_windows.isEmpty());
     }
 
 private:

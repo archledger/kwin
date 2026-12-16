@@ -107,7 +107,7 @@ class CaptureOnlyView : public SceneView
 {
 public:
     CaptureOnlyView(Scene *scene, LogicalOutput *output)
-        : SceneView(scene, output, nullptr, nullptr, nullptr)
+        : SceneView(scene, output, nullptr, nullptr, nullptr, nullptr)
     {
     }
 
@@ -321,7 +321,7 @@ void FifoTest::testFifoOnMixedRefreshOutputs()
     // The refresh reported with the feedback is the one of the view that drove
     // the presentation: only the center output's traversal reaches the item.
     const auto refreshDuration = std::chrono::nanoseconds(1'000'000'000'000 / outputs[centerOutput]->refreshRate());
-    RenderLoop renderLoop(nullptr);
+    RenderLoop renderLoop;
     for (int i = 0; i < 2; ++i) {
         const auto timestamp = target + i * refreshDuration;
         // Use the same item-tree dispatch as WorkspaceScene::prePaint().
@@ -408,7 +408,7 @@ void FifoTest::testFifoIgnoresCaptureViews()
     scene->containerItem()->prepareFrame(realView, realView->logicalOutput(), target);
     QCOMPARE(committed.count(), 1);
     QVERIFY(window->surface()->hasFifoBarrier());
-    RenderLoop renderLoop(nullptr);
+    RenderLoop renderLoop;
     renderLoop.prepareNewFrame();
     OutputFrame outputFrame(&renderLoop, std::chrono::nanoseconds(1'000'000'000'000 / realView->refreshRate()));
     scene->frame(realView, &outputFrame);

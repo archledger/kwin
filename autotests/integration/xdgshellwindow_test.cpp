@@ -9,6 +9,8 @@
 */
 #include "kwin_wayland_test.h"
 
+#include "backends/virtual/virtual_backend.h"
+#include "compositor.h"
 #include "core/backendoutput.h"
 #include "core/colorspace.h"
 #include "core/output.h"
@@ -2756,7 +2758,7 @@ void TestXdgShellWindow::testDecorationBorderOutputBoundary()
     Test::render(surface.get(), QSize(360, 240), Qt::blue);
     QVERIFY(Test::waylandSync());
     configure.clear();
-    window->move(QPointF(100, 1053.375));
+    window->move(QPointF(100, 1054.125));
     const auto original = window->moveResizeGeometry();
     QCOMPARE(original.height(), 290.25);
     QCOMPARE(window->nextTargetScale(), 4.0 / 3.0);
@@ -8883,7 +8885,7 @@ void TestXdgShellWindow::testTransientContextRelease()
     if (scenario == 1) {
         // Output removal releases the settled owner; the record keeps the floating frame and
         // the reservation survives as the barrier.
-        const auto outputs = kwinApp()->outputBackend()->outputs();
+        const auto outputs = workspace()->backendOutputs();
         OutputConfiguration config;
         {
             auto changeSet = config.changeSet(outputs.last());
@@ -9870,8 +9872,8 @@ void TestXdgShellWindow::testNormalizeMaximize()
         break;
     case 3:
         // Decorated: the released axes return to the restore, clamped to the decorated minimum of
-        // 150 on each axis around the restore's centre.
-        expected = QRectF(0, 0, std::max(original.width(), 150.0), std::max(original.height(), 150.0));
+        // 150x20 (0af2e40575) around the restore's centre.
+        expected = QRectF(0, 0, std::max(original.width(), 150.0), std::max(original.height(), 20.0));
         expected.moveCenter(original.center());
         break;
     case 6:
@@ -10198,13 +10200,13 @@ void TestXdgShellWindow::testNormalizeMaximizeSupersession()
         break;
     case 13: {
         // Borderless maximizing: the border returns as the operation's own transition, the receipt
-        // is established against the decorated minimum of 150 on each axis, and the normalization
+        // is established against the decorated minimum of 150x20 (0af2e40575), and the normalization
         // completes with the restore clamped to it around its centre.
         QCOMPARE(result.outcome, Outcome::AppliedCurrent);
         QVERIFY(window->assignmentResultIsCurrent(result));
         QVERIFY(!window->noBorder());
         QCOMPARE(requestedGeometry.count(), 1);
-        QRectF expected(0, 0, std::max(original.width(), 150.0), std::max(original.height(), 150.0));
+        QRectF expected(0, 0, std::max(original.width(), 150.0), std::max(original.height(), 20.0));
         expected.moveCenter(original.center());
         QCOMPARE(QRectF(window->moveResizeGeometry()), expected);
         break;
@@ -11042,8 +11044,8 @@ void TestXdgShellWindow::testConfigurelessRequestSynchronizesRequestedGeometry_d
     // published frame's top-left is not the request's.
     QTest::newRow("bottom-right-kept") << 1 << 4.0 / 3.0 << QRectF(132, 123, 361, 240) << true << false;
     // The request's center belongs to the second output, its image's to the first.
-    QTest::newRow("center-on-an-output-boundary") << 2 << 4.0 / 3.0 << QRectF(1019.0625, 123, 361, 240) << false << true;
-    QTest::newRow("center-on-a-boundary-to-another-scale") << 2 << 1.25 << QRectF(1019.0625, 123, 361, 240) << false << true;
+    QTest::newRow("center-on-an-output-boundary") << 2 << 4.0 / 3.0 << QRectF(1019.5625, 123, 361, 240) << false << true;
+    QTest::newRow("center-on-a-boundary-to-another-scale") << 2 << 1.25 << QRectF(1019.5625, 123, 361, 240) << false << true;
 }
 
 void TestXdgShellWindow::testConfigurelessRequestSynchronizesRequestedGeometry()
@@ -14494,12 +14496,12 @@ void TestXdgShellWindow::testLayoutTransitionUsesPresentedInput()
     QCOMPARE(views.size(), 1);
     auto *const view = views.front();
     auto *const output = view->logicalOutput();
-    auto *const outputLoop = output->backendOutput()->renderLoop();
+    auto *const outputLoop = view->layer()->renderLoop();
     outputLoop->inhibit();
     const auto unlockLoop = qScopeGuard([&]() {
         outputLoop->uninhibit();
     });
-    RenderLoop testLoop(nullptr);
+    RenderLoop testLoop;
     const auto base = std::chrono::steady_clock::now().time_since_epoch() + 1h;
     const auto present = [&](std::chrono::nanoseconds time) {
         scene->containerItem()->prepareFrame(view, output, time);
@@ -14654,7 +14656,7 @@ void TestXdgShellWindow::testLayoutTransitionSchedulesIdleFrames()
     });
     QVERIFY(scriptWidthShow(&f, QStringLiteral("org.example.facade.layouttransition.idle")));
     auto *window = f.client.window;
-    auto *loop = window->output()->backendOutput()->renderLoop();
+    auto *loop = Compositor::self()->sceneView(window->output()->backendOutput())->layer()->renderLoop();
     QSignalSpy presented(loop, &RenderLoop::framePresented);
     kwinApp()->scene()->addRepaintFull();
     QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
@@ -15437,13 +15439,13 @@ void TestXdgShellWindow::testLayoutTransitionPaintsTimedCommit()
     auto *scene = kwinApp()->scene();
     auto *view = scene->sceneViews().front();
     auto *output = view->logicalOutput();
-    auto *loop = output->backendOutput()->renderLoop();
+    auto *loop = view->layer()->renderLoop();
     loop->inhibit();
     const auto uninhibit = qScopeGuard([&]() {
         loop->uninhibit();
     });
     const auto when = std::chrono::steady_clock::now().time_since_epoch() + 1h;
-    RenderLoop testLoop(nullptr);
+    RenderLoop testLoop;
     testLoop.prepareNewFrame();
     OutputFrame before(&testLoop, 16'666'667ns);
     scene->frame(view, &before);
@@ -15490,7 +15492,7 @@ void TestXdgShellWindow::testLayoutTransitionAcrossOutputsUsesDirectInput()
     const auto *other = workspace()->outputAt(QPointF(1480, 200));
     QVERIFY(other && other != window->output());
     QVERIFY(floating.intersects(other->geometryF()));
-    auto *loop = window->output()->backendOutput()->renderLoop();
+    auto *loop = Compositor::self()->sceneView(window->output()->backendOutput())->layer()->renderLoop();
     QSignalSpy presented(loop, &RenderLoop::framePresented);
     kwinApp()->scene()->addRepaintFull();
     QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
@@ -15526,7 +15528,7 @@ void TestXdgShellWindow::testLayoutTransitionYieldsToWindowState()
     const QString key = QStringLiteral("org.example.facade.layouttransition.") + QString::fromLatin1(QTest::currentDataTag());
     QVERIFY(scriptWidthShow(&f, key));
     auto *window = f.client.window;
-    auto *loop = window->output()->backendOutput()->renderLoop();
+    auto *loop = Compositor::self()->sceneView(window->output()->backendOutput())->layer()->renderLoop();
     QSignalSpy presented(loop, &RenderLoop::framePresented);
     kwinApp()->scene()->addRepaintFull();
     QTRY_VERIFY_WITH_TIMEOUT(!presented.isEmpty(), 1000);
@@ -15567,12 +15569,12 @@ void TestXdgShellWindow::testLayoutTransitionYieldsToPointerDrag()
     auto *window = f.client.window;
     auto *scene = kwinApp()->scene();
     auto *view = scene->sceneViews().front();
-    auto *loop = view->logicalOutput()->backendOutput()->renderLoop();
+    auto *loop = view->layer()->renderLoop();
     loop->inhibit();
     const auto uninhibit = qScopeGuard([&]() {
         loop->uninhibit();
     });
-    RenderLoop testLoop(nullptr);
+    RenderLoop testLoop;
     testLoop.prepareNewFrame();
     OutputFrame before(&testLoop, 16'666'667ns);
     scene->frame(view, &before);
@@ -15764,12 +15766,12 @@ void TestXdgShellWindow::testLayoutTransitionSubsurfaceDragAndDecorationInput()
 
         auto *view = scene->sceneViews().front();
         auto *output = view->logicalOutput();
-        auto *outputLoop = output->backendOutput()->renderLoop();
+        auto *outputLoop = view->layer()->renderLoop();
         outputLoop->inhibit();
         const auto unlockLoop = qScopeGuard([&]() {
             outputLoop->uninhibit();
         });
-        RenderLoop testLoop(nullptr);
+        RenderLoop testLoop;
         const auto base = std::chrono::steady_clock::now().time_since_epoch() + 1h;
         const auto present = [&](std::chrono::nanoseconds time) {
             scene->containerItem()->prepareFrame(view, output, time);
@@ -15836,12 +15838,12 @@ void TestXdgShellWindow::testLayoutTransitionSubsurfaceDragAndDecorationInput()
 
         auto *view2 = scene->sceneViews().front();
         auto *output2 = view2->logicalOutput();
-        auto *outputLoop2 = output2->backendOutput()->renderLoop();
+        auto *outputLoop2 = view2->layer()->renderLoop();
         outputLoop2->inhibit();
         const auto unlockLoop2 = qScopeGuard([&]() {
             outputLoop2->uninhibit();
         });
-        RenderLoop testLoop2(nullptr);
+        RenderLoop testLoop2;
         const auto base2 = std::chrono::steady_clock::now().time_since_epoch() + 1h;
         const auto present2 = [&](std::chrono::nanoseconds time) {
             scene->containerItem()->prepareFrame(view2, output2, time);
@@ -15906,12 +15908,12 @@ void TestXdgShellWindow::testLayoutTransitionIgnoresNonPrimaryView()
     auto *scene = kwinApp()->scene();
     auto *view = scene->sceneViews().front();
     auto *output = view->logicalOutput();
-    auto *outputLoop = output->backendOutput()->renderLoop();
+    auto *outputLoop = view->layer()->renderLoop();
     outputLoop->inhibit();
     const auto unlockLoop = qScopeGuard([&]() {
         outputLoop->uninhibit();
     });
-    RenderLoop testLoop(nullptr);
+    RenderLoop testLoop;
     const auto presentOn = [&](SceneView *targetView, std::chrono::nanoseconds time) {
         scene->containerItem()->prepareFrame(targetView, output, time);
         testLoop.prepareNewFrame();
@@ -15931,7 +15933,7 @@ void TestXdgShellWindow::testLayoutTransitionIgnoresNonPrimaryView()
     const QTransform beforePaint = window->windowItem()->transform();
     const QTransform beforeInput = window->windowItem()->layoutTransitionInputTransform();
 
-    SceneView captureView(scene, output, nullptr, nullptr, nullptr);
+    SceneView captureView(scene, output, nullptr, nullptr, nullptr, nullptr);
     presentOn(&captureView, starts + 125ms);
     QCOMPARE(window->windowItem()->transform(), beforePaint);
     QCOMPARE(window->windowItem()->layoutTransitionInputTransform(), beforeInput);
@@ -17103,8 +17105,8 @@ void TestXdgShellWindow::testTransientOffGridSizeLimits()
     client.surface->commit(KWayland::Client::Surface::CommitFlag::None);
     QVERIFY(Test::waylandSync());
     QVERIFY(client.answerAll());
-    // A decorated window's minimum is at least 150 by 150 (XdgToplevelWindow::minSize).
-    QCOMPARE(window->minSize(), QSizeF(minimum).expandedTo(QSizeF(150, 150)));
+    // A decorated window's minimum is at least 150 by 20 (XdgToplevelWindow::minSize, 0af2e40575).
+    QCOMPARE(window->minSize(), QSizeF(minimum).expandedTo(QSizeF(150, 20)));
     if (maximum.isValid()) {
         QCOMPARE(window->maxSize(), QSizeF(maximum));
     }
@@ -22912,6 +22914,7 @@ void TestXdgShellWindow::testCompatibilityCancellation()
         QVERIFY(!window->tile());
     }
     auto targets = std::make_unique<TileManager>(window->moveResizeOutput());
+    targets->addDesktop(desktop);
     QPointer<Tile> target = targets->quickTile(QuickTileFlag::Left);
     QPointer<Tile> other = targets->quickTile(QuickTileFlag::Right);
     QVERIFY(target && other);
@@ -23945,6 +23948,7 @@ void TestXdgShellWindow::testTransientRegistryRetiredRoot()
     QVERIFY(Test::waylandSync());
     auto manager = std::make_unique<TileManager>(window->moveResizeOutput());
     auto desktop = VirtualDesktopManager::self()->currentDesktop(window->moveResizeOutput());
+    manager->addDesktop(desktop);
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
@@ -23989,6 +23993,7 @@ void TestXdgShellWindow::testTransientRegistryDestructorReentry()
     auto output = workspace()->outputs().first();
     auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
     auto manager = std::make_unique<TileManager>(output);
+    manager->addDesktop(desktop);
     TransientTileController controller;
     QCOMPARE(controller.createTree(manager.get(), desktop, RectF(0, 0, 0.5, 1)), Result::Accepted);
     QPointer<Tile> root(controller.rootTile());
@@ -24033,6 +24038,9 @@ void TestXdgShellWindow::testTransientRegistryDrainSnapshots()
     desktops->setCount(std::max(oldCount, uint(2)));
     auto output = workspace()->outputs().first();
     auto manager = std::make_unique<TileManager>(output);
+    for (VirtualDesktop *desk : desktops->desktops()) {
+        manager->addDesktop(desk);
+    }
     TransientTileController first;
     TransientTileController second;
     QCOMPARE(first.createTree(manager.get(), desktops->desktops().first(), RectF(0, 0, 0.5, 1)), Result::Accepted);
@@ -24082,6 +24090,7 @@ void TestXdgShellWindow::testTransientRegistryTransactions()
     auto output = workspace()->outputs().first();
     auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
     TileManager manager(output);
+    manager.addDesktop(desktop);
     TransientTileController first;
     TransientTileController replacement;
     TransientTileController probe;
@@ -24122,6 +24131,7 @@ void TestXdgShellWindow::testTransientRegistryClosedRegistration()
     auto output = workspace()->outputs().first();
     auto desktop = VirtualDesktopManager::self()->currentDesktop(output);
     TileManager manager(output);
+    manager.addDesktop(desktop);
     TransientTileController first;
     TransientTileController replacement;
     QCOMPARE(first.createTree(&manager, desktop, RectF(0, 0, 0.5, 1)), Result::Accepted);
@@ -24152,6 +24162,9 @@ void TestXdgShellWindow::testTransientRegistryDesktopRemoval()
     auto removed = desktops->desktops().last();
     QVERIFY(removed != current);
     TileManager manager(output);
+    for (VirtualDesktop *desk : desktops->desktops()) {
+        manager.addDesktop(desk);
+    }
     TransientTileController first;
     TransientTileController replacement;
     QCOMPARE(first.createTree(&manager, removed, RectF(0, 0, 0.5, 1)), Result::Accepted);
@@ -24202,6 +24215,9 @@ void TestXdgShellWindow::testTransientRegistryForgetReentry()
     QVERIFY(Test::waylandSync());
     auto manager = std::make_unique<TileManager>(window->moveResizeOutput());
     auto desktop = desktops->currentDesktop(window->moveResizeOutput());
+    for (VirtualDesktop *desk : desktops->desktops()) {
+        manager->addDesktop(desk);
+    }
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
@@ -24711,7 +24727,9 @@ void TestXdgShellWindow::testOutputUpdateRetainsClosedWindow()
 
 void TestXdgShellWindow::testOutputUpdateCleanupReentry()
 {
-    QPointer<BackendOutput> removed(workspace()->outputs().first()->backendOutput());
+    // Since 776e4dd8a8, Workspace::m_backendOutputs retains BackendOutput until after
+    // updateOutputs() returns; LogicalOutput is still released during updateOutputs() cleanup.
+    QPointer<LogicalOutput> removed(workspace()->outputs().first());
     int notifications = 0;
     bool reentered = false;
     QObject callbackContext;
@@ -24755,7 +24773,7 @@ void TestXdgShellWindow::testOutputUpdateCallerLifetime_data()
 void TestXdgShellWindow::testOutputUpdateCallerLifetime()
 {
     QFETCH(bool, queryConfiguration);
-    const auto backends = kwinApp()->outputBackend()->outputs();
+    const auto backends = workspace()->backendOutputs();
     QPointer<BackendOutput> disabled(backends.last());
     OutputConfiguration disable;
     disable.changeSet(disabled)->enabled = false;
@@ -24774,7 +24792,7 @@ void TestXdgShellWindow::testOutputUpdateCallerLifetime()
     connect(workspace()->outputs().first(), &LogicalOutput::changed, &callbackContext, [&]() {
         if (!removed) {
             removed = true;
-            kwinApp()->outputBackend()->removeVirtualOutput(disabled);
+            kwinApp()->virtualBackend()->removeVirtualOutput(disabled);
         }
     });
     if (queryConfiguration) {
