@@ -1638,7 +1638,7 @@ void Workspace::updateOutputs()
         }
     }
 
-    if (!m_activeOutput) {
+    if (!m_outputs.isEmpty() && !m_outputs.contains(m_activeOutput)) {
         setActiveOutput(m_outputs[0]);
     }
 
@@ -2636,16 +2636,41 @@ void Workspace::desktopResized(const QHash<Window *, LogicalOutput *> &oldOutput
         setActiveOutput(m_outputs[0]);
     }
 
-    const auto updateWindowOutputs = [this](Window *window) {
-        window->setMoveResizeOutput(outputAt(window->moveResizeGeometry().center()));
-        if (!window->isDeleted()) {
-            window->setOutput(outputAt(window->frameGeometry().center()));
+    const auto updateWindowOutputs = [this](const QList<Window *> &windows) {
+        QList<QPointer<Window>> snapshot;
+        snapshot.reserve(windows.size());
+        for (Window *window : windows) {
+            snapshot.append(window);
+        }
+        for (const auto &guard : std::as_const(snapshot)) {
+            Window *window = guard.data();
+            if (!window) {
+                continue;
+            }
+            window->ref();
+            const auto lifetime = qScopeGuard([window]() {
+                window->unref();
+            });
+            if (!window->isDeleted()) {
+                window->setMoveResizeOutput(outputAt(window->moveResizeGeometry().center()));
+                if (!window->isDeleted()) {
+                    window->setOutput(outputAt(window->frameGeometry().center()));
+                    continue;
+                }
+            }
+            if (window->moveResizeOutput() && !m_outputs.contains(window->moveResizeOutput())) {
+                window->setMoveResizeOutput(outputAt(window->moveResizeGeometry().center()));
+            }
+            if (window->output() && !m_outputs.contains(window->output())) {
+                window->setOutput(outputAt(window->frameGeometry().center()));
+            }
         }
     };
-    forEachLiveWindow(stackingOrder(), updateWindowOutputs);
+    updateWindowOutputs(stackingOrder());
+    updateWindowOutputs(deleted);
 
     // TODO: Track uninitialized windows in the Workspace too.
-    forEachLiveWindow(waylandServer()->windows(), updateWindowOutputs);
+    updateWindowOutputs(waylandServer()->windows());
 
     // restore cursor position
     const auto oldCursorOutput = std::find_if(m_oldScreenGeometries.cbegin(), m_oldScreenGeometries.cend(), [](const auto &geometry) {
@@ -2780,7 +2805,10 @@ void Workspace::rearrange(const QHash<Window *, LogicalOutput *> &oldOutputs)
         m_workArea = workArea;
         m_screenAreas = screenAreas;
 
-        m_inRearrange = true;
+        const bool wasInRearrange = std::exchange(m_inRearrange, true);
+        const auto restoreRearrange = qScopeGuard([this, wasInRearrange]() {
+            m_inRearrange = wasInRearrange;
+        });
         m_restrictedArea = restrictedArea;
 
 #if KWIN_BUILD_X11
@@ -2797,8 +2825,6 @@ void Workspace::rearrange(const QHash<Window *, LogicalOutput *> &oldOutputs)
                 window->checkWorkspacePosition(RectF(), oldOutputs.value(window, nullptr));
             }
         });
-
-        m_inRearrange = false;
     }
 }
 

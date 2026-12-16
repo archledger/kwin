@@ -172,6 +172,10 @@ private Q_SLOTS:
     void testTemporaryDpmsHotplug();
     void testDpmsWakeDuringSleep();
     void testTemporaryDpmsHotplugEnableChange();
+    void testDeletedWindowOutputUpdatedOnOutputRemoval();
+    void testSendToOutputRebasesReleasedTransientFloating();
+    void testActiveOutputUpdatedBeforeOutputRemovedAndReentrantRearrange();
+    void testOutputConfigurationStoreEmptyModes();
 };
 
 void OutputChangesTest::initTestCase()
@@ -3210,6 +3214,301 @@ void OutputChangesTest::testTemporaryDpmsHotplugEnableChange()
     // re-adding the output immediately should keep it off
     Test::setOutputConfig(outputs);
     QCOMPARE(workspace()->dpmsState(), Workspace::DpmsState::Off);
+}
+
+void OutputChangesTest::testDeletedWindowOutputUpdatedOnOutputRemoval()
+{
+    Test::setOutputConfig({
+        Test::OutputInfo{.geometry = Rect(0, 0, 1280, 1024), .scale = 1.0},
+        Test::OutputInfo{.geometry = Rect(1280, 0, 1280, 1024), .scale = 2.0},
+    });
+    const auto initialOutputs = workspace()->outputs();
+    QCOMPARE(initialOutputs.size(), 2);
+    LogicalOutput *firstOutput = initialOutputs[0];
+    LogicalOutput *secondOutput = initialOutputs[1];
+
+    // Case A: a window already marked deleted while held by a closing animation/screencast ref.
+    std::unique_ptr<KWayland::Client::Surface> surfaceA(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shellA(Test::createXdgToplevelSurface(surfaceA.get()));
+    auto *windowA = Test::renderAndWaitForShown(surfaceA.get(), QSize(200, 100), Qt::blue);
+    QVERIFY(windowA);
+    windowA->move(QPointF(100, 100));
+    QCOMPARE(windowA->output(), firstOutput);
+    QCOMPARE(windowA->moveResizeOutput(), firstOutput);
+
+    windowA->ref();
+    const auto releaseA = qScopeGuard([windowA]() {
+        windowA->unref();
+    });
+    windowA->destroyWindow();
+    QVERIFY(windowA->isDeleted());
+    QCOMPARE(windowA->output(), firstOutput);
+
+    // Case B: a live window that closes inside setMoveResizeOutput() during desktopResized().
+    std::unique_ptr<KWayland::Client::Surface> surfaceB(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shellB(Test::createXdgToplevelSurface(surfaceB.get()));
+    auto *windowB = Test::renderAndWaitForShown(surfaceB.get(), QSize(200, 100), Qt::green);
+    QVERIFY(windowB);
+    windowB->move(QPointF(150, 150));
+    QCOMPARE(windowB->output(), firstOutput);
+    QCOMPARE(windowB->moveResizeOutput(), firstOutput);
+
+    bool closedMidUpdate = false;
+    bool heldB = false;
+    const auto releaseB = qScopeGuard([&heldB, windowB]() {
+        if (heldB) {
+            windowB->unref();
+        }
+    });
+    QObject context;
+    connect(windowB, &Window::nextTargetScaleChanged, &context, [&]() {
+        if (!closedMidUpdate) {
+            closedMidUpdate = true;
+            windowB->ref();
+            heldB = true;
+            windowB->destroyWindow();
+        }
+    });
+
+    // Disable the first output via OutputConfiguration so secondOutput stays live while firstOutput is freed.
+    OutputConfiguration config;
+    config.changeSet(firstOutput->backendOutput())->enabled = false;
+    QVERIFY(workspace()->applyOutputConfiguration(config));
+    context.deleteLater();
+
+    QCOMPARE(workspace()->outputs().size(), 1);
+    LogicalOutput *remaining = workspace()->outputs().front();
+    QCOMPARE(remaining, secondOutput);
+    QVERIFY(workspace()->outputs().contains(windowA->output()));
+    QVERIFY(workspace()->outputs().contains(windowA->moveResizeOutput()));
+    QCOMPARE(windowA->output(), remaining);
+    QCOMPARE(windowA->moveResizeOutput(), remaining);
+
+    QVERIFY(closedMidUpdate);
+    QVERIFY(windowB->isDeleted());
+    QVERIFY(workspace()->outputs().contains(windowB->output()));
+    QVERIFY(workspace()->outputs().contains(windowB->moveResizeOutput()));
+    QCOMPARE(windowB->output(), remaining);
+    QCOMPARE(windowB->moveResizeOutput(), remaining);
+}
+
+void OutputChangesTest::testSendToOutputRebasesReleasedTransientFloating()
+{
+    const auto outputs = workspace()->outputs();
+    QCOMPARE(outputs.size(), 2);
+    LogicalOutput *leftOutput = outputs[0];
+    LogicalOutput *rightOutput = outputs[1];
+
+    // Case 1: released (Restoring) window with no tile transferred to another output.
+    {
+        std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+        std::unique_ptr<Test::XdgToplevel> shell(Test::createXdgToplevelSurface(surface.get()));
+        shell->set_app_id(QStringLiteral("org.example.send-to-output-restoring"));
+        QSignalSpy surfaceSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(400, 300), Qt::blue);
+        QVERIFY(window);
+        QVERIFY(surfaceSpy.wait());
+        window->move(QPointF(200, 150));
+        shell->xdgSurface()->ack_configure(surfaceSpy.last().at(0).value<quint32>());
+        Test::render(surface.get(), QSize(400, 300), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        const RectF floating = window->frameGeometry();
+        QCOMPARE(floating, RectF(200, 150, 400, 300));
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+        QObject provider;
+        const auto token = writer.registerProvider(&provider);
+        const auto id = window->internalId();
+        const QString key = QStringLiteral("org.example.send-to-output-restoring");
+        QVERIFY(writer.trackWindow(id, key));
+        QCOMPARE(writer.record(token, 1, {id, QRectF(floating), 1, TransientPlacementWriter::Origin::Manual}),
+                 TransientPlacementWriter::Result::Accepted);
+
+        TransientTileController controller;
+        auto *desktop = VirtualDesktopManager::self()->currentDesktop(leftOutput);
+        QCOMPARE(controller.createTree(workspace()->tileManager(leftOutput), desktop, RectF(0, 0, 0.5, 1)),
+                 TransientTileController::Result::Accepted);
+        const auto snap = writer.snapshot();
+        QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+                 TransientTileController::Result::Accepted);
+        QVERIFY(surfaceSpy.wait());
+        const auto gen = window->ownedTransientPlacementGeneration();
+        QVERIFY(gen != 0);
+
+        // Detach-only release leaves the Restoring record with no requestedTile.
+        QCOMPARE(controller.clearTree(controller.generation()), TransientTileController::Result::Accepted);
+        QVERIFY(!window->requestedTile());
+        QCOMPARE(window->requestedQuickTileMode(), QuickTileMode(QuickTileFlag::None));
+        QCOMPARE(window->transientFloatingFrame(), floating);
+
+        window->sendToOutput(rightOutput);
+        QCOMPARE(window->moveResizeOutput(), rightOutput);
+        QVERIFY2(rightOutput->geometryF().contains(window->transientFloatingFrame()),
+                 qPrintable(QStringLiteral("floating stayed on old output: %1,%2 %3x%4")
+                                .arg(window->transientFloatingFrame().x())
+                                .arg(window->transientFloatingFrame().y())
+                                .arg(window->transientFloatingFrame().width())
+                                .arg(window->transientFloatingFrame().height())));
+        QCOMPARE(window->transientFloatingFrame().topLeft(), QPointF(1280 + 200, 150));
+    }
+
+    // Case 2: quick-tiled window with a released (Restoring) record transferred to another output.
+    {
+        std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+        std::unique_ptr<Test::XdgToplevel> shell(Test::createXdgToplevelSurface(surface.get()));
+        shell->set_app_id(QStringLiteral("org.example.send-to-output-quicktile"));
+        QSignalSpy surfaceSpy(shell->xdgSurface(), &Test::XdgSurface::configureRequested);
+        auto *window = Test::renderAndWaitForShown(surface.get(), QSize(400, 300), Qt::cyan);
+        QVERIFY(window);
+        QVERIFY(surfaceSpy.wait());
+        window->move(QPointF(220, 160));
+        shell->xdgSurface()->ack_configure(surfaceSpy.last().at(0).value<quint32>());
+        Test::render(surface.get(), QSize(400, 300), Qt::cyan);
+        QVERIFY(Test::waylandSync());
+        const RectF floating = window->frameGeometry();
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        TransientPlacementWriter writer(dir.filePath(QStringLiteral("placementrc")));
+        QObject provider;
+        const auto token = writer.registerProvider(&provider);
+        const auto id = window->internalId();
+        const QString key = QStringLiteral("org.example.send-to-output-quicktile");
+        QVERIFY(writer.trackWindow(id, key));
+        QCOMPARE(writer.record(token, 1, {id, QRectF(floating), 1, TransientPlacementWriter::Origin::Manual}),
+                 TransientPlacementWriter::Result::Accepted);
+
+        TransientTileController controller;
+        auto *desktop = VirtualDesktopManager::self()->currentDesktop(leftOutput);
+        QCOMPARE(controller.createTree(workspace()->tileManager(leftOutput), desktop, RectF(0, 0, 0.5, 1)),
+                 TransientTileController::Result::Accepted);
+        const auto snap = writer.snapshot();
+        QCOMPARE(controller.admit(controller.generation(), window, &writer, token, key, snap.providerRevision, snap.mapRevision),
+                 TransientTileController::Result::Accepted);
+        const auto gen = window->ownedTransientPlacementGeneration();
+        QVERIFY(gen != 0);
+        QCOMPARE(controller.clearTree(controller.generation()), TransientTileController::Result::Accepted);
+        window->setQuickTileModeAtCurrentPosition(QuickTileFlag::Left);
+        QCOMPARE(window->requestedQuickTileMode(), QuickTileMode(QuickTileFlag::Left));
+
+        window->sendToOutput(rightOutput);
+        QCOMPARE(window->moveResizeOutput(), rightOutput);
+        QVERIFY(rightOutput->geometryF().contains(window->transientFloatingFrame()));
+        QCOMPARE(window->transientFloatingFrame().topLeft(), QPointF(1280 + 220, 160));
+    }
+}
+
+void OutputChangesTest::testActiveOutputUpdatedBeforeOutputRemovedAndReentrantRearrange()
+{
+    // Part A: activeOutput() must already point to a live output when outputRemoved() fires.
+    const auto outputs = workspace()->outputs();
+    QCOMPARE(outputs.size(), 2);
+    LogicalOutput *removedOutput = outputs[0];
+    workspace()->setActiveOutput(removedOutput);
+    QCOMPARE(workspace()->activeOutput(), removedOutput);
+
+    bool observedOutputRemoved = false;
+    bool activeOutputValidDuringSignal = false;
+    QObject signalContext;
+    connect(workspace(), &Workspace::outputRemoved, &signalContext, [&](LogicalOutput *removed) {
+        if (removed == removedOutput) {
+            observedOutputRemoved = true;
+            activeOutputValidDuringSignal = workspace()->outputs().contains(workspace()->activeOutput())
+                && workspace()->activeOutput() != removed;
+        }
+    });
+
+    Test::setOutputConfig({Rect(1280, 0, 1280, 1024)});
+    QVERIFY(observedOutputRemoved);
+    QVERIFY(activeOutputValidDuringSignal);
+
+    // Part B: nested Workspace::rearrange() must not clear m_inRearrange for the outer loop.
+    Test::destroyWaylandConnection();
+    QVERIFY(Test::setupWaylandConnection(Test::AdditionalWaylandInterface::LayerShellV1));
+    Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+
+    // Create a top panel whose exclusive zone we will change to trigger outer and inner rearranges.
+    auto panelSurface = Test::createSurface();
+    auto panelShell = Test::createLayerSurfaceV1(panelSurface.get(), QStringLiteral("rearrange-panel"));
+    panelShell->set_size(1280, 40);
+    panelShell->set_anchor(Test::LayerSurfaceV1::anchor_top | Test::LayerSurfaceV1::anchor_left | Test::LayerSurfaceV1::anchor_right);
+    panelShell->set_exclusive_zone(40);
+    QSignalSpy panelConfigure(panelShell.get(), &Test::LayerSurfaceV1::configureRequested);
+    panelSurface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(panelConfigure.wait());
+    panelShell->ack_configure(panelConfigure.last().at(0).toUInt());
+    auto *panelWindow = Test::renderAndWaitForShown(panelSurface.get(), QSize(1280, 40), Qt::black);
+    QVERIFY(panelWindow);
+
+    auto surface1 = Test::createSurface();
+    auto shell1 = Test::createXdgToplevelSurface(surface1.get());
+    auto *w1 = Test::renderAndWaitForShown(surface1.get(), QSize(200, 100), Qt::red);
+    QVERIFY(w1);
+    w1->move(QPointF(100, 40));
+
+    auto surface2 = Test::createSurface();
+    auto shell2 = Test::createXdgToplevelSurface(surface2.get());
+    auto *w2 = Test::renderAndWaitForShown(surface2.get(), QSize(200, 100), Qt::blue);
+    QVERIFY(w2);
+    w2->move(QPointF(400, 40));
+
+    bool nestedTriggered = false;
+    bool w2ObservedInRearrange = false;
+    QObject rearrangeContext;
+    connect(w1, &Window::frameGeometryAboutToChange, &rearrangeContext, [&]() {
+        if (!nestedTriggered && workspace()->inRearrange()) {
+            nestedTriggered = true;
+            // Mutate the panel's exclusive zone and run a nested rearrange synchronously.
+            panelShell->set_exclusive_zone(80);
+            panelSurface->commit(KWayland::Client::Surface::CommitFlag::None);
+            Test::waylandSync();
+            workspace()->rearrange();
+        }
+    });
+    connect(w2, &Window::frameGeometryAboutToChange, &rearrangeContext, [&]() {
+        if (nestedTriggered) {
+            w2ObservedInRearrange = workspace()->inRearrange();
+        }
+    });
+
+    panelShell->set_exclusive_zone(60);
+    panelSurface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QVERIFY(Test::waylandSync());
+    workspace()->rearrange();
+
+    QVERIFY(nestedTriggered);
+    QVERIFY(w2ObservedInRearrange);
+    QVERIFY(!workspace()->inRearrange());
+}
+
+void OutputChangesTest::testOutputConfigurationStoreEmptyModes()
+{
+    class EmptyModesOutput final : public BackendOutput
+    {
+    public:
+        std::expected<void, OutputError> testPresentation(const std::shared_ptr<OutputFrame> &) override
+        {
+            return {};
+        }
+        std::expected<void, OutputError> present(const QList<OutputLayer *> &, const std::shared_ptr<OutputFrame> &) override
+        {
+            return {};
+        }
+    };
+
+    EmptyModesOutput emptyOutput;
+    QVERIFY(emptyOutput.modes().isEmpty());
+
+    OutputConfigurationStore store;
+    const auto cfg = store.queryConfig({&emptyOutput}, false, AccelerometerOrientation::Undefined, false);
+    QVERIFY(cfg.has_value());
+    const auto &[config, type] = *cfg;
+    const auto changeSet = config.constChangeSet(&emptyOutput);
+    QVERIFY(changeSet);
+    QVERIFY(!changeSet->currentMode.has_value());
+    QCOMPARE(changeSet->enabled, std::optional<bool>(false));
 }
 
 } // namespace KWin
