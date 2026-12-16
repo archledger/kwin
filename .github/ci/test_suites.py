@@ -286,8 +286,34 @@ class KdeMasterLaneTest(unittest.TestCase):
 
     def test_required_upstream_api_pins(self):
         pins = dict(self.pins())
-        self.assertEqual(pins["kdecoration"], "694d746eff7a70cac0a55c83360364135ef14c64")
-        self.assertEqual(pins["plasma-wayland-protocols"], "cd65734cccdf2c60b2e446b0e6416400e697755d")
+        self.assertEqual(pins["kglobalacceld"], "48a2e7eaacadd016051b774bbdcce84bfd1c2c9c")
+        self.assertEqual(pins["kdecoration"], "04901a9d58513958cea6ac65a99d07a525a11d89")
+        self.assertEqual(pins["plasma-wayland-protocols"], "81f22d75443d225e50d797f3888e2a6a3c308331")
+
+    def test_master_build_installs_vulkan_tools(self):
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls = root / "dnf-calls"
+            (bin_dir / "dnf").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\nexit 0\n")
+            (bin_dir / "dnf").chmod(0o755)
+            (bin_dir / "git").write_text("#!/bin/sh\nexit 1\n")
+            (bin_dir / "git").chmod(0o755)
+            deps = root / "deps.txt"
+            deps.write_text(f"kdecoration {commit}\n")
+            packages = root / "packages.tsv"
+            packages.write_text("")
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(
+                ["bash", str(self.ci / "kde-master-build.sh"), str(deps), str(packages)],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            dnf_log = calls.read_text()
+            self.assertRegex(dnf_log, r"install\b.*\bglslc\b")
+            self.assertRegex(dnf_log, r"install\b.*\bmesa-vulkan-drivers\b")
 
     def test_dependency_fetches_use_official_namespaces(self):
         commit = "0123456789abcdef0123456789abcdef01234567"
