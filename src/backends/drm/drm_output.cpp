@@ -287,6 +287,15 @@ std::expected<void, OutputError> DrmOutput::testPresentation(const std::shared_p
 {
     m_desiredPresentationMode = frame->presentationMode();
     const auto layers = m_pipeline->layers();
+    const bool primaryEnabled = std::ranges::any_of(layers, [](OutputLayer *layer) {
+        return layer->isEnabled() && layer->type() == OutputLayerType::Primary;
+    });
+    if (!primaryEnabled) {
+        return std::unexpected(OutputError{
+            .code = OutputErrorCode::InvalidApiUsage,
+            .message = QStringLiteral("The primary plane always has to be enabled"),
+        });
+    }
     const bool nonPrimaryEnabled = std::ranges::any_of(layers, [](OutputLayer *layer) {
         return layer->isEnabled() && layer->type() != OutputLayerType::Primary;
     });
@@ -299,8 +308,19 @@ std::expected<void, OutputError> DrmOutput::testPresentation(const std::shared_p
                 .message = QStringLiteral("Modesets should only be done with the primary plane"),
             });
         }
-        // the atomic test for the modeset has already been done before
-        // so testing again isn't super useful
+        // The atomic test for the modeset has already been done before, but only with a
+        // primary plane that covers the whole mode (see DrmGpu::testPendingConfiguration),
+        // so we need to enforce that same configuration here to ensure a successful modeset.
+        const auto primary = std::ranges::find_if(layers, [](OutputLayer *layer) {
+            return layer->type() == OutputLayerType::Primary;
+        });
+        const Rect fullMode(QPoint(0, 0), m_pipeline->mode()->size());
+        if ((*primary)->targetRect() != fullMode) {
+            return std::unexpected(OutputError{
+                .code = OutputErrorCode::NeedsModeset,
+                .message = QStringLiteral("Modesets need a primary plane that covers the whole output"),
+            });
+        }
         return {};
     }
     m_pipeline->setPresentationMode(frame->presentationMode());
@@ -818,8 +838,19 @@ void DrmOutput::tryKmsColorOffloading(State &next)
             colorPipeline.add1DLUT(iccProfile->vcgt(), ColorspaceType::NonLinearRGB);
         }
     }
+    // Test the color pipeline together with the pending state of all outputs.
+    // Hardware for CTM and GAMMA_LUT can be shared between CRTCs (on msm, only
+    // some mixers have a DSPP), so a test of this pipeline alone can pass
+    // although a pending modeset or another output's color change takes that
+    // hardware, and the later commit then fails.
+    QList<DrmPipeline *> testPipelines;
+    for (DrmOutput *output : m_gpu->drmOutputs()) {
+        if (!output->lease()) {
+            testPipelines.push_back(output->pipeline());
+        }
+    }
     m_pipeline->setCrtcColorPipeline(colorPipeline);
-    if (DrmPipeline::commitPipelines({m_pipeline}, m_gpu, DrmPipeline::CommitMode::Test)) {
+    if (DrmPipeline::commitPipelines(testPipelines, m_gpu, DrmPipeline::CommitMode::Test)) {
         m_pipeline->applyPendingChanges();
         next.layerBlendingColor = next.blendingColor;
         m_needsShadowBuffer = false;
@@ -832,7 +863,7 @@ void DrmOutput::tryKmsColorOffloading(State &next)
         ColorPipeline simplerPipeline(ValueRange{0, 1}, ColorspaceType::NonLinearRGB);
         simplerPipeline.addMatrix(next.blendingColor->toOther(*encoding, RenderingIntent::AbsoluteColorimetricNoAdaptation), colorPipeline.currentOutputRange(), ColorspaceType::NonLinearRGB);
         m_pipeline->setCrtcColorPipeline(simplerPipeline);
-        if (DrmPipeline::commitPipelines({m_pipeline}, m_gpu, DrmPipeline::CommitMode::Test)) {
+        if (DrmPipeline::commitPipelines(testPipelines, m_gpu, DrmPipeline::CommitMode::Test)) {
             m_pipeline->applyPendingChanges();
             next.layerBlendingColor = next.blendingColor;
             m_needsShadowBuffer = false;
