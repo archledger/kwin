@@ -9,14 +9,13 @@ The fork adds dynamic tiling with per-workspace Dwindle and Master/Stack layouts
 
 ## Install
 
-The full profile is available on Fedora 44 (x86_64). Use the
+The full profile is available on Fedora 44 and Arch Linux (x86_64). Use the
 [Plasma Fusion installer](https://github.com/archledger/plasma-fusion#install) to
 install the matching packages. The
 [full-profile guide](https://github.com/archledger/plasma-fusion/blob/main/docs/full-profile.md)
 explains the version pin and how to restore stock KWin.
 
-Standard Plasma Fusion installs use your distribution's KWin. The Arch full profile
-is still in development. The
+Standard Plasma Fusion installs use your distribution's KWin. The
 [latest signed fork release](https://github.com/archledger/kwin/releases/latest)
 lists changes, compatibility and verification details.
 
