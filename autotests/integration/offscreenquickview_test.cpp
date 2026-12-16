@@ -39,6 +39,7 @@
 #include <QScopeGuard>
 #include <QStandardPaths>
 
+#include <chrono>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -118,6 +119,9 @@ public:
     {
         setBuffer(buffer, FileDescriptor{});
         setDestinationSize(buffer->size());
+        // Mark the synthetic surface as size-settled so layerCandidates() exercises
+        // parent-opacity handling rather than the recent-resize settle window.
+        m_lastSizeChange = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     }
 
     RegionF opaque() const override

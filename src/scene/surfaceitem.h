@@ -63,10 +63,16 @@ public:
     virtual void freeze();
 
     /**
+     * Returns the time at which the size of the attached buffer or the destination
+     * size last changed, or std::nullopt if neither has ever been set.
+     */
+    std::optional<std::chrono::steady_clock::time_point> lastSizeChange() const;
+
+    /**
      * like frameTimeEstimation, but takes child items into account
      */
-    std::optional<std::chrono::nanoseconds> recursiveFrameTimeEstimation() const;
-    std::optional<std::chrono::nanoseconds> frameTimeEstimation() const;
+    std::optional<std::chrono::nanoseconds> recursiveFrameTimeEstimation(std::chrono::steady_clock::time_point now) const;
+    std::optional<std::chrono::nanoseconds> frameTimeEstimation(std::chrono::steady_clock::time_point now) const;
 
 Q_SIGNALS:
     void damaged();
@@ -94,6 +100,7 @@ protected:
     std::deque<std::chrono::nanoseconds> m_lastDamageTimeDiffs;
     std::optional<std::chrono::nanoseconds> m_accumulatedTimeDiffs;
     std::optional<std::chrono::steady_clock::time_point> m_lastDamage;
+    std::optional<std::chrono::steady_clock::time_point> m_lastSizeChange;
     std::shared_ptr<SyncReleasePoint> m_bufferReleasePoint;
 };
 

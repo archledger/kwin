@@ -412,15 +412,33 @@ void XdgSurfaceWindow::dispatchMoveResize(const RectF &rect, MoveResizeMode mode
         // whole pixels, client first where they are not.
         const QSizeF roundedRequestedClientSize = surface()->snappedSize(requestedDeviceClientSize(rect.size(), nextTargetScale()));
 
-        const QSizeF roundedClientSize = surface()->snappedSize(clientSize());
+        const QSizeF roundedCommittedClientSize = surface()->snappedSize(clientSize());
         geometryResizeSubmitted(generation);
-        if (roundedRequestedClientSize == roundedClientSize) {
-            const RectF snappedRect = RectF(rect.topLeft(), nextClientSizeToFrameSize(snapToPixels(roundedClientSize, nextTargetScale())));
+
+        const auto anyResizeSinceCommit = [this]() -> bool {
+            const QSizeF committedFrameSize = frameGeometry().size();
+            const qreal scale = std::max(targetScale(), nextTargetScale());
+            for (const XdgSurfaceConfigure *configureEvent : std::as_const(m_configureEvents)) {
+                if (scale > 0 ? !samePixels(configureEvent->bounds.size(), committedFrameSize, scale)
+                              : configureEvent->bounds.size() != committedFrameSize) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const bool resizePending = anyResizeSinceCommit();
+        if (roundedRequestedClientSize == roundedCommittedClientSize && (guarded || !resizePending)) {
+            const RectF snappedRect = RectF(rect.topLeft(), nextClientSizeToFrameSize(snapToPixels(roundedCommittedClientSize, nextTargetScale())));
             const RectF target = m_configureGravity.apply(snappedRect, rect);
             const RectF previousFrame = m_frameGeometry;
             const auto previousUpdate = m_geometryUpdateGeneration;
             if (guarded) {
-                refreshStackContentOrigin();
+                if (resizePending) {
+                    scheduleConfigure();
+                } else {
+                    refreshStackContentOrigin();
+                }
                 publishForAssignment(target, *guarded);
             } else {
                 // The request is resolved here, with no configure and nothing for the client to
