@@ -159,25 +159,30 @@ printf 'core=0\n' >>"$out/STATUS"
 if [ "${MEMCHECK:-0}" = 1 ]; then
     stage=memcheck
     status=0
-    # The only documented suppression: the Qt 6.11.2 startup over-read in
+    # The only documented suppression: the pinned Qt 6.11 startup over-read in
     # QObject::connect(const char*) during QApplication init (see the file's
     # header). It comes from this trusted helper directory, never candidate
     # source, so imported code cannot widen the weekly gate.
     supp=(-v "$ci/memcheck-qt611-known.supp:/ci-known.supp:ro,z")
     # Entries limited to what passes deterministically under valgrind on the hosted
     # software-rendering runner, chosen from three dispatch runs on this branch
-    # (42622615853, 42627504561, 42632270739): the seven below passed every time;
-    # testDecorationRecreationTraversal, testDecorationBridgeReentry and
-    # testMaximizeRestoreRecursion each failed all retry attempts on at least one
-    # runner (QTest event-loop deadlines under ~30x valgrind + llvmpipe; zero memory
-    # errors every time). The excluded entries, like the fifo/tiles ones, stay
-    # covered by the GPU-backed native lane and the functional CI, and must not
-    # randomly turn the weekly gate red. Every attempt keeps its own log and is
-    # reported; an unsuppressed memory finding is sticky and fails the gate.
+    # (42622615853, 42627504561, 42632270739) and weekly run 49377716461: the six
+    # below passed every time; testDecorationRecreationTraversal,
+    # testDecorationBridgeReentry, testMaximizeRestoreRecursion and
+    # testConfigureContentHandoff each failed all retry attempts on at least one
+    # software-rendering run (QTest event-loop deadlines under ~30x valgrind +
+    # llvmpipe; zero memory errors every time — in testConfigureContentHandoff,
+    # the first cold server-side Breeze decoration composite under valgrind +
+    # llvmpipe takes 5.1-7.8s, exceeding Test::waylandSync()'s 5000ms deadline,
+    # while passing all 8 rows with zero memory errors under GPU-backed valgrind).
+    # The excluded entries, like the fifo/tiles ones, stay covered by the
+    # GPU-backed native lane and the functional CI, and must not randomly turn
+    # the weekly gate red. Every attempt keeps its own log and is reported; an
+    # unsuppressed memory finding is sticky and fails the gate.
     for run in "testXdgShellWindow testDecorationSettingsReentry" \
         "testXdgShellWindow testRequestedGeometryReentrantMove" \
         "testXdgShellWindow testGeometryCallbackClose" "testXdgShellWindow testGeometrySupersession" \
-        "testXdgShellWindow testConfigureDiscardReentry" "testXdgShellWindow testConfigureContentHandoff" \
+        "testXdgShellWindow testConfigureDiscardReentry" \
         "testHangDetectorShutdown"; do
         read -r binary function <<<"$run"
         code=0
