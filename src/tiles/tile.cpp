@@ -41,6 +41,11 @@ Tile::Tile(TileManager *tiling, Tile *parent, Type type)
         m_minimumSize = m_parentTile->m_minimumSize;
         m_desktop = m_parentTile->desktop();
     }
+    if (m_tiling) {
+        connect(m_tiling, &QObject::destroyed, this, [this]() {
+            m_tiling = nullptr;
+        });
+    }
     connect(Workspace::self(), &Workspace::configChanged, this, &Tile::windowGeometryChanged);
     connect(Workspace::self(), &Workspace::windowRemoved, this, &Tile::unmanage);
 }
@@ -61,22 +66,32 @@ Tile::~Tile()
         return;
     }
 
-    if (m_tiling->tearingDown()) {
+    if (m_windows.isEmpty() || !m_tiling || m_tiling->tearingDown()) {
         return;
     }
+    const QPointer<TileManager> tiling(m_tiling);
 
     // TODO: Look for alternative designs to evacuate windows from removed tiles.
-    auto windows = m_windows;
-    for (auto *w : windows) {
+    QList<QPointer<Window>> windows;
+    windows.reserve(m_windows.size());
+    for (Window *w : std::as_const(m_windows)) {
+        windows.append(w);
+    }
+    for (const QPointer<Window> &w : std::as_const(windows)) {
+        if (!w) {
+            continue;
+        }
         if (m_quickTileMode != QuickTileFlag::Custom) {
             unmanage(w);
         } else {
-            Tile *tile = nullptr;
-            if (RootTile *root = m_tiling->rootTile(m_desktop)) {
-                tile = root->pick(w->moveResizeGeometry().center());
+            QPointer<Tile> tile;
+            if (tiling && !tiling->tearingDown()) {
+                if (RootTile *root = tiling->rootTile(m_desktop)) {
+                    tile = root->pick(w->moveResizeGeometry().center());
+                }
             }
             unmanage(w);
-            if (tile) {
+            if (tile && w && !w->isDeleted()) {
                 tile->manage(w);
             }
         }
@@ -90,7 +105,8 @@ VirtualDesktop *Tile::desktop() const
 
 bool Tile::isActive() const
 {
-    return m_desktop == VirtualDesktopManager::self()->currentDesktop(m_tiling->output());
+    return m_tiling && m_tiling->output()
+        && m_desktop == VirtualDesktopManager::self()->currentDesktop(m_tiling->output());
 }
 
 bool Tile::isTransient() const
@@ -137,10 +153,17 @@ void Tile::setGeometryFromWindow(const RectF &geom)
 
 void Tile::setGeometryFromAbsolute(const RectF &geom)
 {
-    if (isTransient()) {
+    if (isTransient() || !m_tiling || !m_tiling->output()) {
+        return;
+    }
+    if (!std::isfinite(geom.x()) || !std::isfinite(geom.y())
+        || !std::isfinite(geom.width()) || !std::isfinite(geom.height())) {
         return;
     }
     const RectF outGeom = m_tiling->output()->geometryF();
+    if (outGeom.width() <= 0 || outGeom.height() <= 0) {
+        return;
+    }
     const RectF relGeom((geom.x() - outGeom.x()) / outGeom.width(),
                         (geom.y() - outGeom.y()) / outGeom.height(),
                         geom.width() / outGeom.width(),
@@ -154,6 +177,10 @@ void Tile::setRelativeGeometry(const RectF &geom)
     if (isTransient()) {
         return;
     }
+    if (!std::isfinite(geom.x()) || !std::isfinite(geom.y())
+        || !std::isfinite(geom.width()) || !std::isfinite(geom.height())) {
+        return;
+    }
     RectF constrainedGeom = geom;
     constrainedGeom.setWidth(std::max(constrainedGeom.width(), m_minimumSize.width()));
     constrainedGeom.setHeight(std::max(constrainedGeom.height(), m_minimumSize.height()));
@@ -164,12 +191,37 @@ void Tile::setRelativeGeometry(const RectF &geom)
 
     m_relativeGeometry = constrainedGeom;
 
+    const QPointer<Tile> self(this);
     Q_EMIT relativeGeometryChanged();
+    if (!self) {
+        return;
+    }
     Q_EMIT absoluteGeometryChanged();
+    if (!self) {
+        return;
+    }
     Q_EMIT windowGeometryChanged();
+    if (!self) {
+        return;
+    }
 
     if (isActive()) {
-        for (auto *w : std::as_const(m_windows)) {
+        QList<QPointer<Window>> windows;
+        windows.reserve(m_windows.size());
+        for (Window *w : std::as_const(m_windows)) {
+            windows.append(w);
+        }
+        for (const QPointer<Window> &w : std::as_const(windows)) {
+            if (!self) {
+                return;
+            }
+            if (!w || w->isDeleted() || !m_windows.contains(w)) {
+                continue;
+            }
+            w->ref();
+            const auto lifetime = qScopeGuard([window = w.data()]() {
+                window->unref();
+            });
             // Resize only if we are the currently managing tile for that window
             w->moveResize(windowGeometry());
         }
@@ -188,6 +240,9 @@ RectF Tile::absoluteGeometry() const
 
 RectF Tile::absoluteGeometryFor(const RectF &relative) const
 {
+    if (!m_tiling || !m_tiling->output()) {
+        return {};
+    }
     const RectF geom = workspace()->clientArea(MaximizeArea, m_tiling->output());
     return RectF(std::round(geom.x() + relative.x() * geom.width()),
                  std::round(geom.y() + relative.y() * geom.height()),
@@ -197,6 +252,9 @@ RectF Tile::absoluteGeometryFor(const RectF &relative) const
 
 RectF Tile::absoluteGeometryInScreen() const
 {
+    if (!m_tiling || !m_tiling->output()) {
+        return {};
+    }
     const RectF geom = workspace()->clientArea(MaximizeArea, m_tiling->output());
     return RectF(std::round(m_relativeGeometry.x() * geom.width()),
                  std::round(m_relativeGeometry.y() * geom.height()),
@@ -211,6 +269,9 @@ RectF Tile::windowGeometry() const
 
 RectF Tile::windowGeometryFor(const RectF &relative) const
 {
+    if (!m_tiling || !m_tiling->output()) {
+        return {};
+    }
     // Apply half padding between tiles and full against the screen edges
     QMarginsF effectiveMargins;
     effectiveMargins.setLeft(relative.left() > 0.0 ? m_padding / 2.0 : m_padding);
@@ -224,6 +285,9 @@ RectF Tile::windowGeometryFor(const RectF &relative) const
 
 RectF Tile::maximizedWindowGeometry() const
 {
+    if (!m_tiling || !m_tiling->output()) {
+        return {};
+    }
     const auto geom = absoluteGeometry();
     return geom.intersected(m_tiling->output()->geometryF());
 }
@@ -278,23 +342,61 @@ void Tile::setPadding(qreal padding)
     if (isTransient()) {
         return;
     }
+    if (!std::isfinite(padding) || padding < 0) {
+        return;
+    }
     if (m_padding == padding) {
         return;
     }
 
     m_padding = padding;
 
-    for (auto *t : std::as_const(m_children)) {
-        t->setPadding(padding);
+    const QPointer<Tile> self(this);
+    QList<QPointer<Tile>> children;
+    children.reserve(m_children.size());
+    for (Tile *t : std::as_const(m_children)) {
+        children.append(t);
+    }
+    for (const QPointer<Tile> &t : std::as_const(children)) {
+        if (!self) {
+            return;
+        }
+        if (t && m_children.contains(t)) {
+            t->setPadding(padding);
+        }
+    }
+    if (!self) {
+        return;
     }
     if (isActive()) {
-        for (auto *w : std::as_const(m_windows)) {
+        QList<QPointer<Window>> windows;
+        windows.reserve(m_windows.size());
+        for (Window *w : std::as_const(m_windows)) {
+            windows.append(w);
+        }
+        for (const QPointer<Window> &w : std::as_const(windows)) {
+            if (!self) {
+                return;
+            }
+            if (!w || w->isDeleted() || !m_windows.contains(w)) {
+                continue;
+            }
+            w->ref();
+            const auto lifetime = qScopeGuard([window = w.data()]() {
+                window->unref();
+            });
             // Resize only if we are the currently managing tile for that window
             w->moveResize(windowGeometry());
         }
     }
+    if (!self) {
+        return;
+    }
 
     Q_EMIT paddingChanged(padding);
+    if (!self) {
+        return;
+    }
     Q_EMIT windowGeometryChanged();
 }
 
@@ -308,6 +410,9 @@ void Tile::setMinimumSize(const QSizeF &size)
     if (isTransient()) {
         return;
     }
+    if (!std::isfinite(size.width()) || !std::isfinite(size.height())) {
+        return;
+    }
     QSizeF clampedSize = size;
     clampedSize.setWidth(std::clamp(size.width(), 0.0, 1.0));
     clampedSize.setHeight(std::clamp(size.height(), 0.0, 1.0));
@@ -318,8 +423,11 @@ void Tile::setMinimumSize(const QSizeF &size)
 
     m_minimumSize = clampedSize;
 
+    const QPointer<Tile> self(this);
     setRelativeGeometry(m_relativeGeometry);
-    Q_EMIT minimumSizeChanged(clampedSize);
+    if (self) {
+        Q_EMIT minimumSizeChanged(clampedSize);
+    }
 }
 
 QuickTileMode Tile::quickTileMode() const
@@ -349,11 +457,14 @@ Tile *Tile::rootTile() const
 
 void Tile::resizeFromGravity(Gravity gravity, int x_root, int y_root)
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || !m_tiling || !m_tiling->output()) {
         return;
     }
 
     const RectF outGeom = m_tiling->output()->geometryF();
+    if (outGeom.width() <= 0 || outGeom.height() <= 0) {
+        return;
+    }
     const QPointF relativePos = QPointF((x_root - outGeom.x()) / outGeom.width(), (y_root - outGeom.y()) / outGeom.height());
     RectF newGeom = m_relativeGeometry;
 
@@ -392,11 +503,14 @@ void Tile::resizeFromGravity(Gravity gravity, int x_root, int y_root)
 
 void Tile::resizeByPixels(qreal delta, Qt::Edge edge)
 {
-    if (isTransient() || !m_parentTile) {
+    if (isTransient() || !m_parentTile || !std::isfinite(delta) || !m_tiling || !m_tiling->output()) {
         return;
     }
 
     const auto outGeom = m_tiling->output()->geometryF();
+    if (outGeom.width() <= 0 || outGeom.height() <= 0) {
+        return;
+    }
     auto newGeom = m_relativeGeometry;
 
     switch (edge) {
@@ -447,6 +561,9 @@ bool Tile::manage(Window *window)
     // If the window is not on the same tile's desktop
     // it can't be added
     if (!window->isOnDesktop(m_desktop)) {
+        return false;
+    }
+    if (!m_tiling || !m_tiling->output()) {
         return false;
     }
 
@@ -501,6 +618,7 @@ bool Tile::manageLegacy(Window *window)
 
     // There can be only one window owner per root tile, so make it forget
     // if anybody else had the association
+    const QPointer<Tile> self(this);
     bool evacuated = false;
     const auto evacuate = [&evacuated, window](Tile *tile) {
         if (tile->remove(window)) {
@@ -510,17 +628,29 @@ bool Tile::manageLegacy(Window *window)
 
     const auto outputs = workspace()->outputs();
     for (LogicalOutput *output : outputs) {
+        if (!self) {
+            return false;
+        }
         if (TileManager *manager = workspace()->tileManager(output)) {
             if (Tile *rootTile = manager->rootTile(m_desktop)) {
                 rootTile->visitDescendants(evacuate);
+            }
+            if (!self) {
+                return false;
             }
             if (Tile *rootTile = manager->quickRootTile(m_desktop)) {
                 rootTile->visitDescendants(evacuate);
             }
         }
     }
+    if (!self || window->isDeleted()) {
+        return false;
+    }
 
     add(window);
+    if (!self || window->isDeleted()) {
+        return false;
+    }
 
     // We can actually manage the window geometry if our desktop is current
     // or if our desktop is the only desktop the window is in
@@ -586,6 +716,7 @@ bool Tile::unmanage(Window *window)
 
 bool Tile::unmanageLegacy(Window *window)
 {
+    const QPointer<Tile> self(this);
     if (!remove(window)) {
         // Nothing to remove: still newer same-window intent for any older operation (conservative
         // rule); a transient target above keeps its refusal contract instead. A null argument
@@ -596,7 +727,7 @@ bool Tile::unmanageLegacy(Window *window)
         return false;
     }
 
-    if (window->requestedTile() == this) {
+    if (self && window && !window->isDeleted() && window->requestedTile() == this) {
         window->requestTile(nullptr);
     }
     return true;
@@ -660,8 +791,11 @@ void Tile::add(Window *window)
     // and before the callbacks sees this change as its own and any later one as foreign.
     window->noteTileMembershipChanged();
 
+    const QPointer<Tile> self(this);
     Q_EMIT windowAdded(window);
-    Q_EMIT windowsChanged();
+    if (self) {
+        Q_EMIT windowsChanged();
+    }
 }
 
 bool Tile::remove(Window *window)
@@ -672,8 +806,11 @@ bool Tile::remove(Window *window)
     }
     window->noteTileMembershipChanged();
 
+    const QPointer<Tile> self(this);
     Q_EMIT windowRemoved(window);
-    Q_EMIT windowsChanged();
+    if (self) {
+        Q_EMIT windowsChanged();
+    }
     return true;
 }
 
@@ -974,24 +1111,51 @@ Window::AssignmentStepResult Tile::forgetForAssignment(Window *window, const Til
 void Tile::insertChild(int position, Tile *item)
 {
     Q_ASSERT(position >= 0);
+    if (!item) {
+        return;
+    }
     const bool wasEmpty = m_children.isEmpty();
     item->setParent(this);
 
     m_children.insert(std::clamp<qsizetype>(position, 0, m_children.length()), item);
 
+    const QPointer<Tile> self(this);
     if (wasEmpty) {
         Q_EMIT isLayoutChanged(true);
-        auto windows = m_windows;
-        for (auto *w : windows) {
-            Tile *tile = m_tiling->rootTile(m_desktop)->pick(w->moveResizeGeometry().center());
+        if (!self) {
+            return;
+        }
+        QList<QPointer<Window>> windows;
+        windows.reserve(m_windows.size());
+        for (Window *w : std::as_const(m_windows)) {
+            windows.append(w);
+        }
+        for (const QPointer<Window> &w : std::as_const(windows)) {
+            if (!self) {
+                return;
+            }
+            if (!w || w->isDeleted() || !m_windows.contains(w)) {
+                continue;
+            }
+            QPointer<Tile> tile;
+            if (m_tiling) {
+                if (RootTile *root = m_tiling->rootTile(m_desktop)) {
+                    tile = root->pick(w->moveResizeGeometry().center());
+                }
+            }
             unmanage(w);
-            if (tile) {
+            if (!self) {
+                return;
+            }
+            if (tile && w && !w->isDeleted()) {
                 tile->manage(w);
             }
         }
     }
 
-    Q_EMIT childTilesChanged();
+    if (self) {
+        Q_EMIT childTilesChanged();
+    }
 }
 
 void Tile::destroyChild(Tile *tile)
@@ -1008,15 +1172,34 @@ void Tile::removeChild(Tile *child)
     const bool wasEmpty = m_children.isEmpty();
     const int idx = m_children.indexOf(child);
     m_children.removeAll(child);
+    const QPointer<Tile> self(this);
     if (m_children.isEmpty() && !wasEmpty) {
         Q_EMIT isLayoutChanged(false);
-    }
-    if (idx > -1) {
-        for (int i = idx; i < m_children.count(); ++i) {
-            Q_EMIT m_children[i]->rowChanged(i);
+        if (!self) {
+            return;
         }
     }
-    Q_EMIT childTilesChanged();
+    if (idx > -1) {
+        QList<QPointer<Tile>> remaining;
+        remaining.reserve(std::max<qsizetype>(0, m_children.count() - idx));
+        for (int i = idx; i < m_children.count(); ++i) {
+            remaining.append(m_children[i]);
+        }
+        for (const QPointer<Tile> &sibling : std::as_const(remaining)) {
+            if (!self) {
+                return;
+            }
+            if (sibling) {
+                const int rowIndex = m_children.indexOf(sibling);
+                if (rowIndex >= 0) {
+                    Q_EMIT sibling->rowChanged(rowIndex);
+                }
+            }
+        }
+    }
+    if (self) {
+        Q_EMIT childTilesChanged();
+    }
 }
 
 QList<Tile *> Tile::childTiles() const
@@ -1053,9 +1236,20 @@ Tile *Tile::parentTile() const
 
 void Tile::visitDescendants(std::function<void(Tile *child)> callback)
 {
+    const QPointer<Tile> self(this);
     callback(this);
-    for (Tile *child : m_children) {
-        child->visitDescendants(callback);
+    if (!self) {
+        return;
+    }
+    QList<QPointer<Tile>> children;
+    children.reserve(m_children.size());
+    for (Tile *child : std::as_const(m_children)) {
+        children.append(child);
+    }
+    for (const QPointer<Tile> &child : std::as_const(children)) {
+        if (child) {
+            child->visitDescendants(callback);
+        }
     }
 }
 

@@ -166,6 +166,7 @@ Q_SIGNALS:
     void providerRetired(const QUuid &token);
 
 private:
+    friend class TransientPlacementWriterTest;
     struct WindowRecord
     {
         QString key;

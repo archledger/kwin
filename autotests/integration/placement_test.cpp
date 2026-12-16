@@ -11,8 +11,13 @@
 #include "kwin_wayland_test.h"
 
 #include "core/output.h"
+#include "core/outputbackend.h"
+#include "core/outputconfiguration.h"
 #include "placement.h"
 #include "pointer_input.h"
+#include "tiles/transientplacementwriter.h"
+#include "tiles/transienttilecontroller.h"
+#include "virtualdesktops.h"
 #include "wayland_server.h"
 #include "window.h"
 #include "workspace.h"
@@ -46,6 +51,8 @@ private Q_SLOTS:
     void testCascadeIfCoveringIgnoreAlreadyCovered();
     void testTitlebarOnScreen_data();
     void testTitlebarOnScreen();
+    void testPlacementTrackerRestoreSurvivesReentrantRemoval();
+    void testPlacementTrackerIgnoresAutomaticWorkspaceLayout();
 
 private:
     void setPlacementPolicy(PlacementPolicy policy);
@@ -558,6 +565,134 @@ void TestPlacement::testTitlebarOnScreen()
     Window *window = Test::renderAndWaitForShown(surface.get(), QSize(100, workspace()->outputs().front()->geometry().height() + 100), Qt::red);
     QVERIFY(window);
     QCOMPARE(window->frameGeometry().y(), 0);
+
+    shellSurface.reset();
+    QVERIFY(Test::waitForWindowClosed(window));
+}
+
+void TestPlacement::testPlacementTrackerRestoreSurvivesReentrantRemoval()
+{
+    setPlacementPolicy(PlacementSmart);
+    const auto backendOutputs = kwinApp()->outputBackend()->outputs();
+    QCOMPARE(backendOutputs.size(), 2);
+    const auto restoreOutputs = qScopeGuard([backendOutputs]() {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = true;
+        workspace()->applyOutputConfiguration(config);
+    });
+
+    std::unique_ptr<KWayland::Client::Surface> surface1(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shellSurface1(Test::createXdgToplevelSurface(surface1.get()));
+    Window *w1 = Test::renderAndWaitForShown(surface1.get(), QSize(300, 220), Qt::red);
+    QVERIFY(w1);
+
+    std::unique_ptr<KWayland::Client::Surface> surface2(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shellSurface2(Test::createXdgToplevelSurface(surface2.get()));
+    Window *w2 = Test::renderAndWaitForShown(surface2.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(w2);
+
+    w1->move(QPointF(50, 60));
+    w2->move(QPointF(1350, 60));
+    QCOMPARE(w1->frameGeometry().topLeft(), QPointF(50, 60));
+    QCOMPARE(w2->frameGeometry().topLeft(), QPointF(1350, 60));
+
+    // Disable output 1 while keeping output UUIDs stable so PlacementTracker saves/restores the exact layout key.
+    {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = false;
+        QVERIFY(workspace()->applyOutputConfiguration(config));
+    }
+    w1->move(QPointF(160, 180));
+
+    // When re-enabling output 1, destroy w1 and w2 reentrantly inside w1's frameGeometryChanged.
+    // PlacementTracker::restore() must snapshot m_savedWindows, hold ref()/unref(), and not crash or UAF.
+    QPointer<Window> guard1(w1);
+    QPointer<Window> guard2(w2);
+    bool callbackRan = false;
+    const auto conn = connect(w1, &Window::frameGeometryChanged, w1, [&]() {
+        callbackRan = true;
+        if (guard2) {
+            guard2->destroyWindow();
+        }
+        if (guard1) {
+            guard1->destroyWindow();
+        }
+    }, Qt::SingleShotConnection);
+
+    {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = true;
+        QVERIFY(workspace()->applyOutputConfiguration(config));
+    }
+    disconnect(conn);
+    QVERIFY(callbackRan);
+    QVERIFY(!guard1 || guard1->isDeleted());
+    QVERIFY(!guard2 || guard2->isDeleted());
+
+    shellSurface2.reset();
+    surface2.reset();
+    shellSurface1.reset();
+    surface1.reset();
+    QVERIFY(Test::waylandSync());
+}
+
+void TestPlacement::testPlacementTrackerIgnoresAutomaticWorkspaceLayout()
+{
+    setPlacementPolicy(PlacementSmart);
+    const auto backendOutputs = kwinApp()->outputBackend()->outputs();
+    QCOMPARE(backendOutputs.size(), 2);
+    const auto restoreOutputs = qScopeGuard([backendOutputs]() {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = true;
+        workspace()->applyOutputConfiguration(config);
+    });
+
+    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
+    QSignalSpy configured(shellSurface->xdgSurface(), &Test::XdgSurface::configureRequested);
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+    if (!configured.isEmpty() || configured.wait(200)) {
+        shellSurface->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+        Test::render(surface.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+    window->move(QPointF(100, 120));
+    const RectF floating = window->frameGeometry();
+    QCOMPARE(floating, RectF(100, 120, 300, 220));
+
+    auto *writer = workspace()->placementWriter();
+    auto *controller = workspace()->transientTileController();
+    QVERIFY(writer && controller);
+    QObject provider;
+    const QUuid token = writer->registerProvider(&provider);
+    QVERIFY(!token.isNull());
+
+    auto *output = window->moveResizeOutput();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const RectF layoutCell(0, 0, 640, 500);
+    configured.clear();
+    QCOMPARE(controller->applyWorkspaceLayout(output, desktop, {{window->internalId(), layoutCell}}, false, token),
+             TransientTileController::Result::Accepted);
+    QTRY_VERIFY(!configured.isEmpty());
+    shellSurface->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+    Test::render(surface.get(), QSize(640, 500), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(window->frameGeometry(), layoutCell);
+
+    // Switching output configuration (disable output 1, then re-enable it) must restore the user's
+    // saved floating geometry, not the automatic workspace-layout cell.
+    {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = false;
+        QVERIFY(workspace()->applyOutputConfiguration(config));
+    }
+    {
+        OutputConfiguration config;
+        config.changeSet(backendOutputs[1])->enabled = true;
+        QVERIFY(workspace()->applyOutputConfiguration(config));
+    }
+    QCOMPARE(window->moveResizeGeometry(), floating);
 
     shellSurface.reset();
     QVERIFY(Test::waitForWindowClosed(window));
