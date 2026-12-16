@@ -16,6 +16,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <limits>
 #include <memory>
 
 namespace KWin
@@ -73,6 +74,10 @@ private Q_SLOTS:
     void orderlyUnloadKeepsUnattemptedRecord();
     void unloadPreservesPlacementData_data();
     void unloadPreservesPlacementData();
+    void rejectsInvalidKeysAndCapsEntries();
+    void deferredOutdatedEventDoesNotMutateRevisionOrWatermark();
+    void rejectsOutOfRangeCoordinates();
+    void forgetWindowCleansUpEvenWhenDeferredApplyFails();
 };
 
 void TransientPlacementWriterTest::writesExistingPlacementFormat()
@@ -1166,6 +1171,154 @@ void TransientPlacementWriterTest::unloadPreservesPlacementData()
     TransientPlacementWriter afterRestart(path);
     QCOMPARE(afterRestart.snapshot().entries.value(QStringLiteral("app")), placed);
     QCOMPARE(afterRestart.snapshot().entries.value(QStringLiteral("other")), orderly ? coalesced : QRectF());
+}
+
+void TransientPlacementWriterTest::rejectsInvalidKeysAndCapsEntries()
+{
+    using Result = TransientPlacementWriter::Result;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("placementrc"));
+    TransientPlacementWriter writer(path);
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    QVERIFY(!token.isNull());
+
+    // Unpaired UTF-16 surrogates, NUL/control characters, and overlong keys must be rejected.
+    const QString highSurrogate(QChar(0xD800));
+    const QString lowSurrogate(QChar(0xDC00));
+    const QString nulKey = QStringLiteral("app") + QChar(0) + QStringLiteral("name");
+    const QString ctrlKey = QStringLiteral("app\nname");
+    const QString overlongKey(257, QLatin1Char('a'));
+    QVERIFY(!writer.trackWindow(QUuid::createUuid(), highSurrogate));
+    QVERIFY(!writer.trackWindow(QUuid::createUuid(), lowSurrogate));
+    QVERIFY(!writer.trackWindow(QUuid::createUuid(), nulKey));
+    QVERIFY(!writer.trackWindow(QUuid::createUuid(), ctrlKey));
+    QVERIFY(!writer.trackWindow(QUuid::createUuid(), overlongKey));
+
+    // A valid surrogate pair (U+1F600) round-trips through UTF-8 JSON and must be accepted.
+    const QString emojiKey = QStringLiteral("app-") + QString::fromUcs4(U"\U0001F600");
+    const auto emojiWin = QUuid::createUuid();
+    QVERIFY(writer.trackWindow(emojiWin, emojiKey));
+    const QRectF frame(100, 120, 400, 300);
+    QCOMPARE(writer.record(token, 1, {emojiWin, frame, 1, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+    QVERIFY(writer.flush());
+
+    // Fill up to the 2048-entry cap, then reject new keys while still allowing updates to existing keys.
+    quint64 rev = 1;
+    for (int i = 1; i < 2048; ++i) {
+        const auto win = QUuid::createUuid();
+        const QString key = QStringLiteral("app-%1").arg(i);
+        QVERIFY(writer.trackWindow(win, key));
+        QCOMPARE(writer.record(token, ++rev, {win, frame, 1, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+    }
+    QCOMPARE(writer.snapshot().entries.size(), 2048);
+
+    const auto overflowWin = QUuid::createUuid();
+    QVERIFY(writer.trackWindow(overflowWin, QStringLiteral("app-overflow")));
+    const quint64 revBeforeOverflow = writer.snapshot().providerRevision;
+    QCOMPARE(writer.record(token, rev + 1, {overflowWin, frame, 1, TransientPlacementWriter::Origin::Manual}), Result::InvalidRecord);
+    QCOMPARE(writer.snapshot().providerRevision, revBeforeOverflow);
+    QCOMPARE(writer.snapshot().entries.size(), 2048);
+
+    // Updating an existing key while at capacity must still succeed.
+    const QRectF updated(140, 160, 420, 320);
+    QCOMPARE(writer.record(token, ++rev, {emojiWin, updated, 2, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+    QCOMPARE(writer.snapshot().entries.value(emojiKey), updated);
+}
+
+void TransientPlacementWriterTest::deferredOutdatedEventDoesNotMutateRevisionOrWatermark()
+{
+    using Result = TransientPlacementWriter::Result;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto owner = QUuid::createUuid();
+    const auto sibling = QUuid::createUuid();
+    const auto third = QUuid::createUuid();
+    const QRectF original(73, 91, 430, 310);
+    const QRectF moved(200, 120, 500, 360);
+    QVERIFY(writer.trackWindow(owner, QStringLiteral("app")));
+    QVERIFY(writer.trackWindow(third, QStringLiteral("app")));
+    QCOMPARE(writer.record(token, 1, {owner, original, 1, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+    QCOMPARE(writer.record(token, 2, {third, original, 2, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+
+    // Give third a restoreWatermark of 10 by running a short reserve/restore cycle on third after untrack/re-key?
+    // Simpler: reserve on owner (single window), completeRestore to install watermark on owner, then test third.
+    QVERIFY(writer.forgetWindow(third));
+    QCOMPARE(writer.reserve(token, reservation(writer, owner, original)), Result::Accepted);
+    QCOMPARE(writer.activateReservation(token, owner, QStringLiteral("generation-1")), Result::Accepted);
+    QCOMPARE(writer.beginRestore(owner, QStringLiteral("generation-1")), Result::Accepted);
+    QCOMPARE(writer.completeRestore(owner, QStringLiteral("generation-1"), 10), Result::Accepted);
+
+    // Start a second reservation on owner, queue a deferred update at seq=20 on sibling.
+    auto req2 = reservation(writer, owner, original);
+    req2.generation = QStringLiteral("generation-2");
+    QCOMPARE(writer.reserve(token, req2), Result::Accepted);
+    QVERIFY(writer.trackWindow(sibling, QStringLiteral("app")));
+    QCOMPARE(writer.record(token, 3, {sibling, moved, 20, TransientPlacementWriter::Origin::Manual}), Result::Deferred);
+    QCOMPARE(writer.snapshot().providerRevision, quint64(3));
+
+    // Owner has restoreWatermark=10 and eventSequence=1. Submitting seq=15 (above watermark 10,
+    // but <= deferred 20) in Prepared phase must return OutdatedEvent without advancing
+    // providerRevision or clearing restoreWatermark.
+    QCOMPARE(writer.record(token, 4, {owner, moved, 15, TransientPlacementWriter::Origin::Manual}), Result::OutdatedEvent);
+    QCOMPARE(writer.snapshot().providerRevision, quint64(3));
+
+    // Because restoreWatermark was NOT cleared, a Close event at rev=4, seq=16 is still Suppressed.
+    QCOMPARE(writer.record(token, 4, {owner, moved, 16, TransientPlacementWriter::Origin::Close}), Result::Suppressed);
+    QCOMPARE(writer.snapshot().providerRevision, quint64(4));
+
+    // And a fresh sibling with seq=15 also leaves providerRevision untouched at 4.
+    const auto fourth = QUuid::createUuid();
+    QVERIFY(writer.trackWindow(fourth, QStringLiteral("app")));
+    QCOMPARE(writer.record(token, 5, {fourth, moved, 15, TransientPlacementWriter::Origin::Manual}), Result::OutdatedEvent);
+    QCOMPARE(writer.snapshot().providerRevision, quint64(4));
+}
+
+void TransientPlacementWriterTest::rejectsOutOfRangeCoordinates()
+{
+    using Result = TransientPlacementWriter::Result;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto window = QUuid::createUuid();
+    QVERIFY(writer.trackWindow(window, QStringLiteral("app")));
+
+    QCOMPARE(writer.record(token, 1, {window, QRectF(1e20, 0, 500, 500), 1, TransientPlacementWriter::Origin::Manual}), Result::InvalidRecord);
+    QCOMPARE(writer.record(token, 1, {window, QRectF(-1e20, 0, 500, 500), 1, TransientPlacementWriter::Origin::Manual}), Result::InvalidRecord);
+    QCOMPARE(writer.record(token, 1, {window, QRectF(0, 1e20, 500, 500), 1, TransientPlacementWriter::Origin::Manual}), Result::InvalidRecord);
+    QCOMPARE(writer.record(token, 1, {window, QRectF(std::numeric_limits<double>::max(), 0, 500, 500), 1, TransientPlacementWriter::Origin::Manual}), Result::InvalidRecord);
+    QVERIFY(writer.snapshot().entries.isEmpty());
+}
+
+void TransientPlacementWriterTest::forgetWindowCleansUpEvenWhenDeferredApplyFails()
+{
+    using Result = TransientPlacementWriter::Result;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    TransientPlacementWriter writer(directory.filePath(QStringLiteral("placementrc")));
+    QObject provider;
+    const auto token = writer.registerProvider(&provider);
+    const auto owner = QUuid::createUuid();
+    const auto sibling = QUuid::createUuid();
+    const QRectF original(73, 91, 430, 310);
+    const QRectF moved(200, 100, 600, 400);
+    QVERIFY(writer.trackWindow(owner, QStringLiteral("app")));
+    QCOMPARE(writer.record(token, 1, {owner, original, 1, TransientPlacementWriter::Origin::Manual}), Result::Accepted);
+    QCOMPARE(writer.reserve(token, reservation(writer, owner, original)), Result::Accepted);
+    QVERIFY(writer.trackWindow(sibling, QStringLiteral("app")));
+    QCOMPARE(writer.record(token, 2, {sibling, moved, 20, TransientPlacementWriter::Origin::Manual}), Result::Deferred);
+
+    // Saturate m_mapRevision so applyRecord() cannot advance it when forgetting the owner.
+    writer.m_mapRevision = std::numeric_limits<quint64>::max();
+    QVERIFY(writer.forgetWindow(owner));
+    QVERIFY(!writer.isReserved(owner));
+    QVERIFY(writer.windowBinding(owner).isEmpty());
 }
 
 } // namespace KWin

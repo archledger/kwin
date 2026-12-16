@@ -26,11 +26,25 @@ namespace KWin
 
 using Origin = TransientPlacementWriter::Origin;
 
+namespace
+{
+
+QUuid parseCanonicalToken(const QString &token)
+{
+    const QUuid parsed(token);
+    if (parsed.isNull() || parsed.toString() != token) {
+        return {};
+    }
+    return parsed;
+}
+
+} // namespace
+
 TransientTilingApi::TransientTilingApi(Workspace *workspace, QObject *parent)
     : QObject(parent)
     , m_workspace(workspace)
 {
-    auto controller = workspace->transientTileController();
+    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
     if (controller) {
         connect(controller, &TransientTileController::treeChanged, this, &TransientTilingApi::treeChanged);
         connect(controller, &TransientTileController::workspaceLayoutMismatch, this, &TransientTilingApi::workspaceLayoutMismatch);
@@ -49,19 +63,27 @@ QString TransientTilingApi::registerProvider(QObject *provider)
         return QString();
     }
     const auto token = writer->registerProvider(provider);
-    return token.toString();
+    return token.isNull() ? QString() : token.toString();
 }
 
 bool TransientTilingApi::trackWindow(Window *window, const QString &key)
 {
-    auto writer = m_workspace ? m_workspace->placementWriter() : nullptr;
-    if (!writer || !window) {
+    const QPointer<TransientPlacementWriter> writer(m_workspace ? m_workspace->placementWriter() : nullptr);
+    if (!writer || !window || window->isDeleted() || window->isUnmanaged() || window->isSpecialWindow()
+        || !window->isNormalWindow() || window->isTransient()) {
+        return false;
+    }
+    const QString expectedKey = TransientTileController::placementKey(window);
+    if (expectedKey.isEmpty() || (!key.isEmpty() && key != expectedKey)) {
         return false;
     }
     const QUuid id = window->internalId();
     // Tracking reports a key conflict before it returns, and the conflict's handlers run then.
     const QPointer<Window> guard(window);
-    if (!writer->trackWindow(id, key.isEmpty() ? TransientTileController::placementKey(window) : key)) {
+    if (!writer->trackWindow(id, expectedKey)) {
+        return false;
+    }
+    if (!writer) {
         return false;
     }
     if (!guard) {
@@ -73,8 +95,8 @@ bool TransientTilingApi::trackWindow(Window *window, const QString &key)
     // would stay bound and refuse the app's next window as its conflict. At the QObject's
     // destruction, like the ownership's own cleanup, so the provider's close record still
     // finds the window.
-    connect(window, &QObject::destroyed, writer, [writer, id]() {
-        if (!writer->forgetWindow(id) && !writer->windowBinding(id).isEmpty()) {
+    connect(window, &QObject::destroyed, writer.data(), [writer, id]() {
+        if (writer && !writer->forgetWindow(id) && !writer->windowBinding(id).isEmpty()) {
             qCWarning(KWIN_CORE) << "Failed to remove transient placement tracking for" << id;
         }
     });
@@ -97,16 +119,22 @@ int TransientTilingApi::record(const QString &token, int revision, Window *windo
     if (!writer || !window) {
         return -1;
     }
-    const auto provider = QUuid(token);
+    const auto provider = parseCanonicalToken(token);
     if (provider.isNull()) {
         return -1;
+    }
+    if (revision < 0) {
+        return static_cast<int>(TransientPlacementWriter::Result::StaleRevision);
+    }
+    if (eventSequence < 0) {
+        return static_cast<int>(TransientPlacementWriter::Result::OutdatedEvent);
     }
     TransientPlacementWriter::Update update;
     update.window = window->internalId();
     update.frame = frame;
-    update.eventSequence = eventSequence;
+    update.eventSequence = static_cast<quint64>(eventSequence);
     update.origin = static_cast<Origin>(origin);
-    return static_cast<int>(writer->record(provider, revision, update));
+    return static_cast<int>(writer->record(provider, static_cast<quint64>(revision), update));
 }
 
 QVariantMap TransientTilingApi::snapshot()
@@ -138,7 +166,7 @@ QVariantMap TransientTilingApi::snapshot()
 QVariantMap TransientTilingApi::createTile(LogicalOutput *output, VirtualDesktop *desktop,
                                            const QRectF &relativeRect)
 {
-    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QPointer<TransientTileController> controller(m_workspace ? m_workspace->transientTileController() : nullptr);
     QVariantMap out;
     if (!controller || !output || !desktop) {
         out.insert(QStringLiteral("result"), -1);
@@ -153,28 +181,31 @@ QVariantMap TransientTilingApi::createTile(LogicalOutput *output, VirtualDesktop
     }
     const auto result = controller->createTree(manager, desktop, relativeRect);
     out.insert(QStringLiteral("result"), static_cast<int>(result));
-    out.insert(QStringLiteral("generation"), static_cast<int>(controller->generation()));
+    out.insert(QStringLiteral("generation"),
+               result == TransientTileController::Result::Accepted && controller
+                   ? static_cast<int>(controller->generation())
+                   : 0);
     return out;
 }
 
 int TransientTilingApi::admitTile(int generation, Window *window, const QString &key,
                                   const QString &providerToken)
 {
-    auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
+    const QPointer<TransientTileController> controller(m_workspace ? m_workspace->transientTileController() : nullptr);
     auto writer = m_workspace ? m_workspace->placementWriter() : nullptr;
-    if (!controller || !writer || !window) {
+    if (!controller || !writer || !window || generation <= 0) {
         return -1;
     }
     const auto snap = writer->snapshot();
     const auto result = controller->admit(
-        generation,
+        static_cast<quint64>(generation),
         window,
         writer,
-        QUuid(providerToken),
+        parseCanonicalToken(providerToken),
         key.isEmpty() ? TransientTileController::placementKey(window) : key,
         snap.providerRevision,
         snap.mapRevision);
-    if (result == TransientTileController::Result::Accepted) {
+    if (result == TransientTileController::Result::Accepted && controller) {
         endTreeWhenVacated(controller);
     }
     return static_cast<int>(result);
@@ -183,25 +214,25 @@ int TransientTilingApi::admitTile(int generation, Window *window, const QString 
 bool TransientTilingApi::enableLayoutTransitions(int generation, const QString &providerToken)
 {
     auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
-    const QUuid provider(providerToken);
-    return controller && generation > 0 && provider.toString() == providerToken
-        && controller->enableLayoutTransitions(generation, provider);
+    const QUuid provider = parseCanonicalToken(providerToken);
+    return controller && generation > 0 && !provider.isNull()
+        && controller->enableLayoutTransitions(static_cast<quint64>(generation), provider);
 }
 
 bool TransientTilingApi::restoreLayoutMasterWindow(int generation, Window *window, const QString &providerToken)
 {
     auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
-    const QUuid provider(providerToken);
-    return controller && generation > 0 && provider.toString() == providerToken
-        && controller->restoreLayoutMasterWindow(generation, window, provider);
+    const QUuid provider = parseCanonicalToken(providerToken);
+    return controller && generation > 0 && !provider.isNull()
+        && controller->restoreLayoutMasterWindow(static_cast<quint64>(generation), window, provider);
 }
 
 bool TransientTilingApi::restoreLayoutStackWindow(int generation, Window *window, const QRectF &frame, const QString &providerToken)
 {
     auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
-    const QUuid provider(providerToken);
-    return controller && generation > 0 && provider.toString() == providerToken
-        && controller->restoreLayoutStackWindow(generation, window, frame, provider);
+    const QUuid provider = parseCanonicalToken(providerToken);
+    return controller && generation > 0 && !provider.isNull()
+        && controller->restoreLayoutStackWindow(static_cast<quint64>(generation), window, frame, provider);
 }
 
 int TransientTilingApi::placeStackWindow(int generation, Window *window, const QRectF &cell,
@@ -211,7 +242,7 @@ int TransientTilingApi::placeStackWindow(int generation, Window *window, const Q
     if (!controller || generation <= 0) {
         return -1;
     }
-    return static_cast<int>(controller->placeStackWindow(generation, window, cell, QUuid(providerToken)));
+    return static_cast<int>(controller->placeStackWindow(static_cast<quint64>(generation), window, cell, parseCanonicalToken(providerToken)));
 }
 
 namespace
@@ -222,9 +253,17 @@ int applyWorkspaceLayoutWithRevision(Workspace *workspace, LogicalOutput *output
                                      quint64 *revisionOut)
 {
     auto *controller = workspace ? workspace->transientTileController() : nullptr;
-    const QUuid provider(providerToken);
-    if (!controller || provider.isNull() || provider.toString() != providerToken) {
+    auto *writer = workspace ? workspace->placementWriter() : nullptr;
+    const QUuid provider = parseCanonicalToken(providerToken);
+    if (!controller || !writer || provider.isNull() || !writer->isProviderRegistered(provider)) {
         return static_cast<int>(TransientTileController::Result::Refused);
+    }
+    if (!output || !desktop || !workspace->outputs().contains(output)
+        || !VirtualDesktopManager::self()->desktops().contains(desktop)) {
+        return static_cast<int>(TransientTileController::Result::InvalidContext);
+    }
+    if (cells.size() > workspace->windows().size()) {
+        return static_cast<int>(TransientTileController::Result::Ineligible);
     }
     QList<TransientTileController::WorkspaceFrame> frames;
     frames.reserve(cells.size());
@@ -274,7 +313,7 @@ QSizeF TransientTilingApi::workspaceLayoutMinimum(Window *window) const
 bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput *output, VirtualDesktop *desktop,
                                                    const QString &providerToken)
 {
-    const QUuid provider(providerToken);
+    const QUuid provider = parseCanonicalToken(providerToken);
     const QPointer<Workspace> workspace(m_workspace);
     const QPointer<Window> targetWindow(window);
     const QPointer<LogicalOutput> targetOutput(output);
@@ -287,12 +326,21 @@ bool TransientTilingApi::announceWorkspaceOverflow(Window *window, LogicalOutput
             && !targetWindow->isDeleted() && targetWindow->isOnCurrentActivity()
             && targetWindow->isOnDesktop(targetDesktop) && targetWindow->moveResizeOutput() == targetOutput;
     };
-    if (provider.isNull() || provider.toString() != providerToken || !current()) {
+    if (provider.isNull() || !current()) {
         return false;
     }
 
 #if KWIN_BUILD_NOTIFICATIONS
+    if (m_overflowNotification) {
+        QPointer<KNotification> previous = m_overflowNotification;
+        m_overflowNotification.clear();
+        previous->close();
+        if (previous) {
+            previous->deleteLater();
+        }
+    }
     auto notification = new KNotification(QStringLiteral("notification"), KNotification::CloseOnTimeout, workspace.data());
+    m_overflowNotification = notification;
     notification->setComponentName(QStringLiteral("plasma_workspace"));
     notification->setIconName(QStringLiteral("preferences-system-windows"));
     notification->setTitle(i18n("Workspace Layout"));
@@ -323,11 +371,10 @@ QVariantMap TransientTilingApi::resizeMasterWidth(int generation, Window *window
     }
     // Only the exact text registerProvider returned: QUuid also reads other spellings of the
     // identifier, and a null one is refused.
-    const QUuid parsed(providerToken);
+    const QUuid parsed = parseCanonicalToken(providerToken);
     // The reply is built from the returned value alone: the request's notifications may have
     // ended the controller's tree, the window or the provider.
-    const auto reply = controller->setOwnedWidthForProvider(generation, window, relativeWidth,
-                                                            parsed.toString() == providerToken ? parsed : QUuid());
+    const auto reply = controller->setOwnedWidthForProvider(static_cast<quint64>(generation), window, relativeWidth, parsed);
     QVariantMap out{{QStringLiteral("result"), static_cast<int>(reply.result)}};
     if (reply.result == TransientTileController::Result::Accepted && reply.target) {
         out.insert(QStringLiteral("target"), QVariantMap{
@@ -360,9 +407,7 @@ void TransientTilingApi::endTreeWhenVacated(TransientTileController *controller)
 
 void TransientTilingApi::endVacatedTree(quint64 generation)
 {
-    // The live Workspace, not the one this facade was created for: the call is queued and can
-    // arrive during the compositor's teardown.
-    auto controller = Workspace::self() ? Workspace::self()->transientTileController() : nullptr;
+    auto controller = m_workspace && m_workspace == Workspace::self() ? m_workspace->transientTileController() : nullptr;
     if (controller && controller->generation() == generation && controller->tile() && controller->tile()->windows().isEmpty()) {
         controller->clearTree(generation);
     }
@@ -371,10 +416,10 @@ void TransientTilingApi::endVacatedTree(quint64 generation)
 int TransientTilingApi::releaseTile(int generation)
 {
     auto controller = m_workspace ? m_workspace->transientTileController() : nullptr;
-    if (!controller) {
+    if (!controller || generation <= 0) {
         return -1;
     }
-    return static_cast<int>(controller->clearTree(generation));
+    return static_cast<int>(controller->clearTree(static_cast<quint64>(generation)));
 }
 
 void TransientTilingApi::restoreWindow(Window *window)
@@ -389,7 +434,7 @@ int TransientTilingApi::settleWindow(Window *window, const QString &providerToke
     if (!m_workspace || !window || window->isDeleted()) {
         return -1;
     }
-    return static_cast<int>(window->settleReleasedTransientOwnership(QUuid(providerToken)));
+    return static_cast<int>(window->settleReleasedTransientOwnership(parseCanonicalToken(providerToken)));
 }
 
 QRectF TransientTilingApi::floatingFrame(Window *window) const

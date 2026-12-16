@@ -80,6 +80,7 @@ public:
         return m_workspaceLayoutRevision;
     }
     int workspaceLayoutStatus(qulonglong revision) const;
+    bool hasAutomaticWorkspaceLayout(const Window *window) const;
 
     quint64 generation() const;
     Tile *rootTile() const;
@@ -106,24 +107,37 @@ private:
         bool restore;
         bool acknowledged = false;
         QMetaObject::Connection destroyed;
+        QMetaObject::Connection closed;
+        QMetaObject::Connection minimizedChanged;
+        QMetaObject::Connection fullScreenChanged;
+        QMetaObject::Connection maximizedChanged;
     };
     struct WorkspaceLayoutBatch
     {
         QSet<QUuid> pending;
         int status = 0; // Pending, settled, mismatched, superseded.
+        QMetaObject::Connection providerRetired;
+    };
+    struct AutomaticWorkspaceEntry
+    {
+        quint64 geometryGeneration = 0;
+        QMetaObject::Connection destroyed;
     };
     quint64 m_workspaceLayoutRevision = 0;
     QMap<quint64, WorkspaceLayoutBatch> m_workspaceLayoutBatches;
     QHash<QUuid, WorkspaceEntry> m_workspaceLayoutEntries;
+    QHash<QUuid, AutomaticWorkspaceEntry> m_automaticWorkspaceLayouts;
 
+    void setAutomaticWorkspaceLayout(Window *window, quint64 geometryGeneration);
+    void clearAutomaticWorkspaceLayout(const QUuid &id);
     void trackWorkspaceLayoutWindow(Window *window, quint64 geometryGeneration, const RectF &target, bool restore);
     void clearWorkspaceLayoutEntry(const QUuid &id, quint64 revision);
-    void settleWorkspaceLayoutWindow(const QUuid &id);
+    void settleWorkspaceLayoutWindow(const QUuid &id, bool queuedSignal = false);
     void cancelWorkspaceLayoutBatch(quint64 revision);
     void commitWorkspaceLayout(Window *window, const QRectF &frame, bool acknowledged, bool hasBuffer,
                                const Window::GeometryRequestOrigin &origin);
     std::optional<RectF> pendingWorkspaceLayoutTarget(const Window *window, const Window::GeometryRequestOrigin &origin) const;
-    void pruneWorkspaceLayoutPending(quint64 revision);
+    void pruneWorkspaceLayoutPending(quint64 revision, bool queuedSignal = false);
     friend class TransientTile;
     friend class Window;
     class Mutation;

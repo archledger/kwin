@@ -8,6 +8,7 @@
 #include <KConfig>
 #include <KConfigGroup>
 
+#include <QDebug>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopedValueRollback>
@@ -20,6 +21,32 @@ namespace KWin
 {
 namespace
 {
+
+constexpr qsizetype kMaxKeyLength = 256;
+constexpr qsizetype kMaxEntries = 2048;
+constexpr qreal kMaxCoordinate = 1e13;
+
+bool validKey(const QString &key)
+{
+    if (key.isEmpty() || key.size() > kMaxKeyLength) {
+        return false;
+    }
+    for (qsizetype i = 0; i < key.size(); ++i) {
+        const QChar ch = key.at(i);
+        if (ch.unicode() < 0x20 || ch.unicode() == 0x7F) {
+            return false;
+        }
+        if (ch.isHighSurrogate()) {
+            if (i + 1 >= key.size() || !key.at(i + 1).isLowSurrogate()) {
+                return false;
+            }
+            ++i;
+        } else if (ch.isLowSurrogate()) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool sameFrame(const QRectF &left, const QRectF &right)
 {
@@ -54,6 +81,9 @@ bool validFrame(const QRectF &frame)
             return false;
         }
     }
+    if (std::abs(frame.x()) > kMaxCoordinate || std::abs(frame.y()) > kMaxCoordinate) {
+        return false;
+    }
     return frame.width() >= 50 && frame.height() >= 50 && frame.width() <= 20000 && frame.height() <= 20000;
 }
 
@@ -71,6 +101,9 @@ QMap<QString, QRectF> readEntries(KConfig &config, bool *valid)
     *valid = document.isObject() && apps.isObject() && (version.isUndefined() || (version.isDouble() && version.toDouble() == 1));
     QMap<QString, QRectF> entries;
     const QJsonObject appEntries = apps.toObject();
+    if (appEntries.size() > kMaxEntries) {
+        *valid = false;
+    }
     for (auto it = appEntries.constBegin(); it != appEntries.constEnd(); ++it) {
         const auto object = it.value().toObject();
         const auto x = object.value(QStringLiteral("x"));
@@ -78,7 +111,11 @@ QMap<QString, QRectF> readEntries(KConfig &config, bool *valid)
         const auto width = object.value(QStringLiteral("width"));
         const auto height = object.value(QStringLiteral("height"));
         const QRectF frame(x.toDouble(), y.toDouble(), width.toDouble(), height.toDouble());
-        if (it.key().isEmpty() || !x.isDouble() || !y.isDouble() || !width.isDouble() || !height.isDouble() || !validFrame(frame)) {
+        if (!validKey(it.key()) || !x.isDouble() || !y.isDouble() || !width.isDouble() || !height.isDouble() || !validFrame(frame)) {
+            *valid = false;
+            continue;
+        }
+        if (entries.size() >= kMaxEntries && !entries.contains(it.key())) {
             *valid = false;
             continue;
         }
@@ -148,7 +185,7 @@ QUuid TransientPlacementWriter::registerProvider(QObject *provider)
 
 bool TransientPlacementWriter::trackWindow(const QUuid &window, const QString &key)
 {
-    if (window.isNull() || key.isEmpty() || m_windows.contains(window) || m_busy) {
+    if (window.isNull() || !validKey(key) || m_windows.contains(window) || m_busy) {
         return false;
     }
     m_windows.insert(window, WindowRecord{key, 0, {}, std::nullopt});
@@ -182,7 +219,7 @@ bool TransientPlacementWriter::forgetWindow(const QUuid &window)
     if (reservation != m_reservations.end() && reservation->owner == window) {
         const auto deferred = reservation->deferred;
         if (deferred && !applyRecord(key, deferred->frame, deferred->eventSequence)) {
-            return false;
+            qWarning() << "Failed to apply deferred placement record while forgetting window" << window << "for key" << key;
         }
         m_reservations.erase(reservation);
     }
@@ -234,25 +271,38 @@ TransientPlacementWriter::Result TransientPlacementWriter::record(const QUuid &p
     if (update.eventSequence <= m_keyEventSequences.value(window->key)) {
         return Result::OutdatedEvent;
     }
+    const bool suppressedByOrigin = update.origin == Origin::Restoration;
+    const bool suppressedByWatermark = !suppressedByOrigin && window->restoreWatermark
+        && (update.origin == Origin::Close || update.eventSequence <= *window->restoreWatermark);
+    auto reservation = m_reservations.find(window->key);
+    const bool suppressedByOwner = !suppressedByOrigin && !suppressedByWatermark
+        && reservation != m_reservations.end()
+        && reservation->owner == update.window && reservation->phase != Phase::Prepared
+        && (reservation->phase != Phase::Restoring || update.origin == Origin::Close);
+    if (!suppressedByOrigin && !suppressedByWatermark && !suppressedByOwner
+        && reservation != m_reservations.end()
+        && reservation->deferred && update.eventSequence <= reservation->deferred->eventSequence) {
+        return Result::OutdatedEvent;
+    }
+    if (!suppressedByOrigin && !suppressedByWatermark && !suppressedByOwner
+        && reservation == m_reservations.end()
+        && !m_entries.contains(window->key) && m_entries.size() >= kMaxEntries) {
+        return Result::InvalidRecord;
+    }
     m_providerRevision = revision;
     window->eventSequence = update.eventSequence;
-    if (update.origin == Origin::Restoration) {
+    if (suppressedByOrigin) {
         return Result::Suppressed;
     }
     if (window->restoreWatermark) {
-        if (update.origin == Origin::Close || update.eventSequence <= *window->restoreWatermark) {
+        if (suppressedByWatermark) {
             return Result::Suppressed;
         }
         window->restoreWatermark.reset();
     }
-    auto reservation = m_reservations.find(window->key);
     if (reservation != m_reservations.end()) {
-        if (reservation->owner == update.window && reservation->phase != Phase::Prepared
-            && (reservation->phase != Phase::Restoring || update.origin == Origin::Close)) {
+        if (suppressedByOwner) {
             return Result::Suppressed;
-        }
-        if (reservation->deferred && update.eventSequence <= reservation->deferred->eventSequence) {
-            return Result::OutdatedEvent;
         }
         if (reservation->phase == Phase::Restoring && reservation->owner == update.window
             && reservation->deferred && reservation->deferred->window != update.window
@@ -291,7 +341,7 @@ TransientPlacementWriter::Result TransientPlacementWriter::reserve(const QUuid &
     if (window == m_windows.end()) {
         return Result::UnknownWindow;
     }
-    if (request.generation.isEmpty() || request.key.isEmpty() || request.key != window->key
+    if (request.generation.isEmpty() || !validKey(request.key) || request.key != window->key
         || !validFrame(request.frame) || !sameFrame(m_entries.value(window->key), request.frame)) {
         return Result::InvalidRecord;
     }
@@ -527,10 +577,14 @@ bool TransientPlacementWriter::isReserved(const QUuid &window) const
 
 bool TransientPlacementWriter::applyRecord(const QString &key, const QRectF &frame, quint64 eventSequence)
 {
-    if (eventSequence <= m_keyEventSequences.value(key)) {
+    if (!validKey(key) || eventSequence <= m_keyEventSequences.value(key)) {
         return false;
     }
-    if (!sameFrame(m_entries.value(key), frame)) {
+    const bool existing = m_entries.contains(key);
+    if (!existing && m_entries.size() >= kMaxEntries) {
+        return false;
+    }
+    if (!existing || !sameFrame(m_entries.value(key), frame)) {
         if (m_mapRevision == std::numeric_limits<quint64>::max()) {
             return false;
         }

@@ -6,11 +6,17 @@
 #ifndef TRANSIENTTILINGAPI_H
 #define TRANSIENTTILINGAPI_H
 
+#include "config-kwin.h"
 #include "tiles/transientplacementwriter.h"
 #include "tiles/transienttilecontroller.h"
 
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
+
+#if KWIN_BUILD_NOTIFICATIONS
+class KNotification;
+#endif
 
 namespace KWin
 {
@@ -203,8 +209,11 @@ private:
     void endTreeWhenVacated(TransientTileController *controller);
     void endVacatedTree(quint64 generation);
 
-    Workspace *m_workspace;
+    QPointer<Workspace> m_workspace;
     QMetaObject::Connection m_vacated;
+#if KWIN_BUILD_NOTIFICATIONS
+    QPointer<KNotification> m_overflowNotification;
+#endif
 };
 
 } // namespace KWin
