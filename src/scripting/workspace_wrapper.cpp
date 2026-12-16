@@ -499,7 +499,8 @@ void WorkspaceWrapper::sendClientToScreen(Window *client, LogicalOutput *output)
 
 TransientPlacementWriter *WorkspaceWrapper::placementWriter() const
 {
-    auto writer = workspace()->placementWriter();
+    auto *ws = workspace();
+    auto *writer = ws ? ws->placementWriter() : nullptr;
     if (writer) {
         QJSEngine::setObjectOwnership(writer, QJSEngine::CppOwnership);
     }
@@ -508,9 +509,13 @@ TransientPlacementWriter *WorkspaceWrapper::placementWriter() const
 
 TransientTilingApi *WorkspaceWrapper::transientTiling() const
 {
-    static TransientTilingApi *api = nullptr;
+    auto *ws = workspace();
+    if (!ws) {
+        return nullptr;
+    }
+    auto *api = ws->findChild<TransientTilingApi *>(QString(), Qt::FindDirectChildrenOnly);
     if (!api) {
-        api = new TransientTilingApi(workspace());
+        api = new TransientTilingApi(ws, ws);
         QJSEngine::setObjectOwnership(api, QJSEngine::CppOwnership);
     }
     return api;

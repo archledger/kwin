@@ -8,8 +8,12 @@
 */
 #include "placementtracker.h"
 #include "core/output.h"
+#include "tiles/transienttilecontroller.h"
 #include "window.h"
 #include "workspace.h"
+
+#include <QPointer>
+#include <QScopeGuard>
 
 namespace KWin
 {
@@ -22,7 +26,7 @@ PlacementTracker::PlacementTracker(Workspace *workspace)
 PlacementTracker::WindowData PlacementTracker::dataForWindow(Window *window) const
 {
     return WindowData{
-        .outputUuid = window->moveResizeOutput()->uuid(),
+        .outputUuid = window->moveResizeOutput() ? window->moveResizeOutput()->uuid() : QString(),
         .geometry = window->moveResizeGeometry(),
         .maximize = window->requestedMaximizeMode(),
         .quickTile = window->requestedQuickTileMode(),
@@ -44,9 +48,12 @@ static bool trackedPlacementIsAutomatic(const Window *window)
     return window->hasTransientOwnershipRecord();
 }
 
-static bool trackedGeometryIsAutomatic(const Window *window)
+static bool trackedGeometryIsAutomatic(const Workspace *workspace, const Window *window)
 {
-    return trackedPlacementIsAutomatic(window) || window->hasAutomaticStackPlacement();
+    const auto *controller = workspace ? workspace->transientTileController() : nullptr;
+    return trackedPlacementIsAutomatic(window)
+        || window->hasAutomaticStackPlacement()
+        || (controller && controller->hasAutomaticWorkspaceLayout(window));
 }
 
 void PlacementTracker::add(Window *window)
@@ -72,7 +79,7 @@ void PlacementTracker::add(Window *window)
     connect(window, &Window::fullscreenGeometryRestoreChanged, this, [this, window]() {
         saveFullscreenGeometryRestore(window);
     });
-    if (!trackedGeometryIsAutomatic(window)) {
+    if (!trackedGeometryIsAutomatic(m_workspace, window)) {
         WindowData data = dataForWindow(window);
         m_data[m_currentKey][window] = data;
     }
@@ -81,6 +88,7 @@ void PlacementTracker::add(Window *window)
 
 void PlacementTracker::remove(Window *window)
 {
+    m_lastRestoreData.remove(window);
     if (m_savedWindows.contains(window)) {
         disconnect(window, nullptr, this, nullptr);
         for (auto &dataMap : m_data) {
@@ -95,30 +103,67 @@ void PlacementTracker::restore(const QString &key)
     if (key == m_currentKey) {
         return;
     }
-    auto &dataMap = m_data[key];
-    const auto outputs = m_workspace->outputs();
+
+    QList<QPointer<Window>> snapshot;
+    snapshot.reserve(m_savedWindows.size());
+    for (Window *window : std::as_const(m_savedWindows)) {
+        snapshot.append(window);
+    }
 
     inhibit();
-    for (const auto window : std::as_const(m_savedWindows)) {
+    const auto restoreGuard = qScopeGuard([this]() {
+        uninhibit();
+    });
+    for (const QPointer<Window> &guarded : std::as_const(snapshot)) {
+        Window *window = guarded.data();
+        if (!window || window->isDeleted() || !m_savedWindows.contains(window)) {
+            continue;
+        }
+        window->ref();
+        const auto lifetime = qScopeGuard([window]() {
+            window->unref();
+        });
+
+        const auto &dataMap = m_data[key];
         const auto it = dataMap.find(window);
         // A mode or interaction may have been saved before the first ordinary geometry.
         if (it != dataMap.end() && it->geometry.isValid()) {
-            const WindowData &newData = it.value();
+            const WindowData newData = it.value();
 
+            const auto alive = [&]() {
+                return guarded && !window->isDeleted() && m_savedWindows.contains(window);
+            };
             window->setQuickTileMode(newData.quickTile, newData.geometry.center());
+            if (!alive()) {
+                continue;
+            }
             window->setMaximize(newData.maximize & MaximizeMode::MaximizeVertical, newData.maximize & MaximizeMode::MaximizeHorizontal);
+            if (!alive()) {
+                continue;
+            }
             window->setFullScreen(newData.fullscreen);
+            if (!alive()) {
+                continue;
+            }
             window->moveResize(newData.geometry);
+            if (!alive()) {
+                continue;
+            }
             window->setGeometryRestore(newData.geometryRestore);
+            if (!alive()) {
+                continue;
+            }
             window->setFullscreenGeometryRestore(newData.fullscreenGeometryRestore);
+            if (!alive()) {
+                continue;
+            }
             m_lastRestoreData[window] = dataForWindow(window);
         }
         // ensure data in current map is always up to date
-        if (!trackedGeometryIsAutomatic(window)) {
-            dataMap[window] = dataForWindow(window);
+        if (guarded && !window->isDeleted() && m_savedWindows.contains(window) && !trackedGeometryIsAutomatic(m_workspace, window)) {
+            m_data[key][window] = dataForWindow(window);
         }
     }
-    uninhibit();
     m_currentKey = key;
 }
 
@@ -129,14 +174,14 @@ void PlacementTracker::init(const QString &key)
 
 void PlacementTracker::saveGeometry(Window *window)
 {
-    if (m_inhibitCount == 0 && !trackedGeometryIsAutomatic(window)) {
+    if (m_inhibitCount == 0 && !trackedGeometryIsAutomatic(m_workspace, window)) {
         auto &data = m_data[m_currentKey][window];
         if (!data.geometry.isValid()) {
             // A new layout first seen with a stack cell need not have a placement yet.
             data = dataForWindow(window);
         } else {
             data.geometry = window->moveResizeGeometry();
-            data.outputUuid = window->moveResizeOutput()->uuid();
+            data.outputUuid = window->moveResizeOutput() ? window->moveResizeOutput()->uuid() : QString();
         }
     }
 }

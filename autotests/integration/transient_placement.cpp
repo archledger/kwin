@@ -10,11 +10,19 @@
 
 #include "core/output.h"
 #include "pointer_input.h"
+#include "scripting/scripting.h"
+#include "scripting/transienttilingapi.h"
+#include "scripting/workspace_wrapper.h"
+#include "tiles/transientplacementwriter.h"
+#include "tiles/transienttilecontroller.h"
+#include "virtualdesktops.h"
 #include "wayland/seat.h"
 #include "wayland/surface.h"
 #include "wayland_server.h"
 #include "window.h"
 #include "workspace.h"
+
+#include "config-kwin.h"
 
 #include <KWayland/Client/compositor.h>
 #include <KWayland/Client/connection_thread.h>
@@ -47,6 +55,8 @@ private Q_SLOTS:
     void init();
     void cleanup();
     void testWorkspaceConstructsPlacementWriter();
+    void testTransientTilingApiOwnershipAndRefusal();
+    void testTransientTilingApiValidationAndBounds();
     void testXdgPopup_data();
     void testXdgPopup();
     void testXdgPopupWithPanel();
@@ -77,6 +87,221 @@ void TransientPlacementTest::initTestCase()
 void TransientPlacementTest::testWorkspaceConstructsPlacementWriter()
 {
     QVERIFY(workspace()->placementWriter() != nullptr);
+}
+
+void TransientPlacementTest::testTransientTilingApiOwnershipAndRefusal()
+{
+    QObject *wrapper = workspace()->scripting() ? workspace()->scripting()->workspaceWrapper() : nullptr;
+    QVERIFY(wrapper);
+    const int index = wrapper->metaObject()->indexOfMethod("transientTiling()");
+    QVERIFY(index >= 0);
+    TransientTilingApi *api = nullptr;
+    void *args[] = {&api};
+    wrapper->qt_metacall(QMetaObject::InvokeMetaMethod, index, args);
+    QVERIFY(api);
+
+    // TransientTilingApi must be owned by Workspace (parented to workspace()), never leaked.
+    QCOMPARE(api->parent(), workspace());
+
+    // Calling transientTiling() again returns the same workspace-owned facade.
+    TransientTilingApi *api2 = nullptr;
+    void *args2[] = {&api2};
+    wrapper->qt_metacall(QMetaObject::InvokeMetaMethod, index, args2);
+    QCOMPARE(api2, api);
+
+    // Refused registerProvider() must return an empty string, not "{00000000-...}".
+    QObject provider1;
+    QObject provider2;
+    QString token1;
+    QString token2;
+    QVERIFY(QMetaObject::invokeMethod(api, "registerProvider", Q_RETURN_ARG(QString, token1), Q_ARG(QObject *, &provider1)));
+    QVERIFY(!token1.isEmpty());
+    QVERIFY(!QUuid(token1).isNull());
+    QVERIFY(QMetaObject::invokeMethod(api, "registerProvider", Q_RETURN_ARG(QString, token2), Q_ARG(QObject *, &provider2)));
+    QCOMPARE(token2, QString());
+
+    // Second createTile() while a tree is active must return Busy with generation == 0.
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    QVariantMap tree1;
+    QVERIFY(QMetaObject::invokeMethod(api, "createTile", Q_RETURN_ARG(QVariantMap, tree1),
+                                      Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                      Q_ARG(QRectF, QRectF(0, 0, 0.5, 1))));
+    QCOMPARE(tree1.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Accepted));
+    const int gen1 = tree1.value(QStringLiteral("generation")).toInt();
+    QVERIFY(gen1 > 0);
+
+    QVariantMap tree2;
+    QVERIFY(QMetaObject::invokeMethod(api, "createTile", Q_RETURN_ARG(QVariantMap, tree2),
+                                      Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                      Q_ARG(QRectF, QRectF(0, 0, 0.5, 1))));
+    QCOMPARE(tree2.value(QStringLiteral("result")).toInt(), int(TransientTileController::Result::Busy));
+    QCOMPARE(tree2.value(QStringLiteral("generation")).toInt(), 0);
+
+    // Non-positive generation in admitTile() / releaseTile() must be rejected with -1.
+    int releaseZero = 0;
+    int releaseNeg = 0;
+    QVERIFY(QMetaObject::invokeMethod(api, "releaseTile", Q_RETURN_ARG(int, releaseZero), Q_ARG(int, 0)));
+    QVERIFY(QMetaObject::invokeMethod(api, "releaseTile", Q_RETURN_ARG(int, releaseNeg), Q_ARG(int, -1)));
+    QCOMPARE(releaseZero, -1);
+    QCOMPARE(releaseNeg, -1);
+
+    int releaseOk = -1;
+    QVERIFY(QMetaObject::invokeMethod(api, "releaseTile", Q_RETURN_ARG(int, releaseOk), Q_ARG(int, gen1)));
+    QCOMPARE(releaseOk, int(TransientTileController::Result::Accepted));
+}
+
+void TransientPlacementTest::testTransientTilingApiValidationAndBounds()
+{
+    QObject *wrapper = workspace()->scripting() ? workspace()->scripting()->workspaceWrapper() : nullptr;
+    QVERIFY(wrapper);
+    const int index = wrapper->metaObject()->indexOfMethod("transientTiling()");
+    QVERIFY(index >= 0);
+    TransientTilingApi *api = nullptr;
+    void *args[] = {&api};
+    wrapper->qt_metacall(QMetaObject::InvokeMetaMethod, index, args);
+    QVERIFY(api);
+
+    QObject provider;
+    QString token;
+    QVERIFY(QMetaObject::invokeMethod(api, "registerProvider", Q_RETURN_ARG(QString, token), Q_ARG(QObject *, &provider)));
+    QVERIFY(!token.isEmpty());
+
+    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> toplevel(Test::createXdgToplevelSurface(surface.get()));
+    toplevel->set_app_id(QStringLiteral("org.example.apihardening"));
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+
+    // Reject mismatched key, invalid UTF-16 surrogate key, special/panel window, and deleted window.
+    bool tracked = true;
+    QVERIFY(QMetaObject::invokeMethod(api, "trackWindow", Q_RETURN_ARG(bool, tracked),
+                                      Q_ARG(Window *, window), Q_ARG(QString, QStringLiteral("org.example.wrong"))));
+    QVERIFY(!tracked);
+    QVERIFY(QMetaObject::invokeMethod(api, "trackWindow", Q_RETURN_ARG(bool, tracked),
+                                      Q_ARG(Window *, window), Q_ARG(QString, QString(QChar(0xD800)))));
+    QVERIFY(!tracked);
+
+    // Special layer-shell dock window must be rejected by trackWindow().
+    std::unique_ptr<KWayland::Client::Surface> dockSurface(Test::createSurface());
+    std::unique_ptr<Test::LayerSurfaceV1> dockShell(Test::createLayerSurfaceV1(dockSurface.get(), QStringLiteral("dock")));
+    dockShell->set_size(1280, 40);
+    dockShell->set_anchor(Test::LayerSurfaceV1::anchor_bottom);
+    dockShell->set_exclusive_zone(40);
+    dockSurface->commit(KWayland::Client::Surface::CommitFlag::None);
+    QSignalSpy dockConfigured(dockShell.get(), &Test::LayerSurfaceV1::configureRequested);
+    QVERIFY(dockConfigured.wait());
+    Window *dock = Test::renderAndWaitForShown(dockSurface.get(), dockConfigured.last().at(1).toSize(), Qt::red);
+    QVERIFY(dock);
+    QVERIFY(QMetaObject::invokeMethod(api, "trackWindow", Q_RETURN_ARG(bool, tracked),
+                                      Q_ARG(Window *, dock), Q_ARG(QString, QStringLiteral("org.example.apihardening"))));
+    QVERIFY(!tracked);
+
+    // Deleted window must be rejected by trackWindow().
+    std::unique_ptr<KWayland::Client::Surface> deadSurface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> deadToplevel(Test::createXdgToplevelSurface(deadSurface.get()));
+    deadToplevel->set_app_id(QStringLiteral("org.example.deadwindow"));
+    Window *deadWindow = Test::renderAndWaitForShown(deadSurface.get(), QSize(200, 150), Qt::green);
+    QVERIFY(deadWindow);
+    deadWindow->ref();
+    deadToplevel.reset();
+    deadSurface.reset();
+    QVERIFY(Test::waitForWindowClosed(deadWindow));
+    QVERIFY(deadWindow->isDeleted());
+    QVERIFY(QMetaObject::invokeMethod(api, "trackWindow", Q_RETURN_ARG(bool, tracked),
+                                      Q_ARG(Window *, deadWindow), Q_ARG(QString, QString())));
+    QVERIFY(!tracked);
+    deadWindow->unref();
+
+    // Valid trackWindow() succeeds with empty key or matching key.
+    QVERIFY(QMetaObject::invokeMethod(api, "trackWindow", Q_RETURN_ARG(bool, tracked),
+                                      Q_ARG(Window *, window), Q_ARG(QString, QStringLiteral("org.example.apihardening"))));
+    QVERIFY(tracked);
+
+    // Negative revision and negative eventSequence must be rejected before widening to quint64.
+    const QRectF frame(100, 120, 300, 220);
+    int recResult = -1;
+    QVERIFY(QMetaObject::invokeMethod(api, "record", Q_RETURN_ARG(int, recResult),
+                                      Q_ARG(QString, token), Q_ARG(int, -1), Q_ARG(Window *, window),
+                                      Q_ARG(QRectF, frame), Q_ARG(int, 1), Q_ARG(int, 0)));
+    QCOMPARE(recResult, int(TransientPlacementWriter::Result::StaleRevision));
+    QVariantMap snap;
+    QVERIFY(QMetaObject::invokeMethod(api, "snapshot", Q_RETURN_ARG(QVariantMap, snap)));
+    QCOMPARE(snap.value(QStringLiteral("providerRevision")).toLongLong(), 0LL);
+
+    QVERIFY(QMetaObject::invokeMethod(api, "record", Q_RETURN_ARG(int, recResult),
+                                      Q_ARG(QString, token), Q_ARG(int, 1), Q_ARG(Window *, window),
+                                      Q_ARG(QRectF, frame), Q_ARG(int, -1), Q_ARG(int, 0)));
+    QCOMPARE(recResult, int(TransientPlacementWriter::Result::OutdatedEvent));
+    QVERIFY(QMetaObject::invokeMethod(api, "snapshot", Q_RETURN_ARG(QVariantMap, snap)));
+    QCOMPARE(snap.value(QStringLiteral("providerRevision")).toLongLong(), 0LL);
+
+    // Subsequent valid record succeeds (neither providerRevision nor key sequence was locked).
+    QVERIFY(QMetaObject::invokeMethod(api, "record", Q_RETURN_ARG(int, recResult),
+                                      Q_ARG(QString, token), Q_ARG(int, 1), Q_ARG(Window *, window),
+                                      Q_ARG(QRectF, frame), Q_ARG(int, 1), Q_ARG(int, 0)));
+    QCOMPARE(recResult, int(TransientPlacementWriter::Result::Accepted));
+
+    // Non-canonical UUID spelling must be rejected across record(), admitTile(), placeStackWindow(), settleWindow().
+    const QString nonCanonical = QUuid(token).toString(QUuid::WithoutBraces);
+    QVERIFY(QMetaObject::invokeMethod(api, "record", Q_RETURN_ARG(int, recResult),
+                                      Q_ARG(QString, nonCanonical), Q_ARG(int, 2), Q_ARG(Window *, window),
+                                      Q_ARG(QRectF, frame), Q_ARG(int, 2), Q_ARG(int, 0)));
+    QCOMPARE(recResult, -1);
+
+    int admitZero = 0;
+    QVERIFY(QMetaObject::invokeMethod(api, "admitTile", Q_RETURN_ARG(int, admitZero),
+                                      Q_ARG(int, 0), Q_ARG(Window *, window), Q_ARG(QString, QString()), Q_ARG(QString, token)));
+    QCOMPARE(admitZero, -1);
+    int admitNeg = 0;
+    QVERIFY(QMetaObject::invokeMethod(api, "admitTile", Q_RETURN_ARG(int, admitNeg),
+                                      Q_ARG(int, -1), Q_ARG(Window *, window), Q_ARG(QString, QString()), Q_ARG(QString, token)));
+    QCOMPARE(admitNeg, -1);
+
+    // applyWorkspaceLayout must authenticate provider before parsing cells, and bound cells to window count.
+    auto *output = workspace()->outputs().front();
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    const QString unregisteredToken = QUuid::createUuid().toString();
+    const QVariantList invalidCell{{QVariantMap{{QStringLiteral("id"), QStringLiteral("not-a-uuid")}, {QStringLiteral("frame"), QStringLiteral("bad")}}}};
+    int layoutResult = -1;
+    QVERIFY(QMetaObject::invokeMethod(api, "applyWorkspaceLayout", Q_RETURN_ARG(int, layoutResult),
+                                      Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                      Q_ARG(QVariantList, invalidCell), Q_ARG(bool, false), Q_ARG(QString, unregisteredToken)));
+    // Must refuse unauthorized provider BEFORE returning InvalidGeometry from parsing cells.
+    QCOMPARE(layoutResult, int(TransientTileController::Result::Refused));
+
+    // Oversized cells list (> workspace()->windows().size()) is rejected before parsing entries.
+    QVariantList oversized;
+    for (int i = 0; i < workspace()->windows().size() + 5; ++i) {
+        oversized.append(QVariantMap{{QStringLiteral("id"), QStringLiteral("bad")}, {QStringLiteral("frame"), QStringLiteral("bad")}});
+    }
+    QVERIFY(QMetaObject::invokeMethod(api, "applyWorkspaceLayout", Q_RETURN_ARG(int, layoutResult),
+                                      Q_ARG(LogicalOutput *, output), Q_ARG(VirtualDesktop *, desktop),
+                                      Q_ARG(QVariantList, oversized), Q_ARG(bool, false), Q_ARG(QString, token)));
+    QCOMPARE(layoutResult, int(TransientTileController::Result::Ineligible));
+
+#if KWIN_BUILD_NOTIFICATIONS
+    // Rapid announceWorkspaceOverflow calls coalesce active KNotification instances.
+    bool announced1 = false;
+    bool announced2 = false;
+    QVERIFY(QMetaObject::invokeMethod(api, "announceWorkspaceOverflow", Q_RETURN_ARG(bool, announced1),
+                                      Q_ARG(Window *, window), Q_ARG(LogicalOutput *, output),
+                                      Q_ARG(VirtualDesktop *, desktop), Q_ARG(QString, token)));
+    QVERIFY(announced1);
+    QVERIFY(QMetaObject::invokeMethod(api, "announceWorkspaceOverflow", Q_RETURN_ARG(bool, announced2),
+                                      Q_ARG(Window *, window), Q_ARG(LogicalOutput *, output),
+                                      Q_ARG(VirtualDesktop *, desktop), Q_ARG(QString, token)));
+    QVERIFY(announced2);
+    QCoreApplication::processEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    int activeNotifications = 0;
+    for (QObject *child : workspace()->children()) {
+        if (child->inherits("KNotification")) {
+            ++activeNotifications;
+        }
+    }
+    QVERIFY(activeNotifications <= 1);
+#endif
 }
 
 void TransientPlacementTest::init()

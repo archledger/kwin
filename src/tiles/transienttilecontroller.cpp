@@ -322,10 +322,11 @@ private:
 
 QString TransientTileController::placementKey(Window *window)
 {
+    if (!window) {
+        return {};
+    }
     QString key = window->desktopFileName();
-    if (key.isEmpty()) {
-        key = window->resourceClass();
-    } else {
+    if (!key.isEmpty()) {
         const auto slash = key.lastIndexOf(QLatin1Char('/'));
         if (slash >= 0) {
             key = key.mid(slash + 1);
@@ -333,6 +334,8 @@ QString TransientTileController::placementKey(Window *window)
         if (key.endsWith(QStringLiteral(".desktop"))) {
             key.chop(8);
         }
+    } else {
+        key = window->resourceClass();
     }
     return key.toLower();
 }
@@ -411,6 +414,26 @@ TransientTileController::TransientTileController(QObject *parent)
 TransientTileController::~TransientTileController()
 {
     m_shuttingDown = true;
+    const auto revisions = m_workspaceLayoutBatches.keys();
+    for (quint64 revision : revisions) {
+        cancelWorkspaceLayoutBatch(revision);
+    }
+    for (auto &batch : m_workspaceLayoutBatches) {
+        disconnect(batch.providerRetired);
+    }
+    m_workspaceLayoutBatches.clear();
+    for (auto &entry : m_workspaceLayoutEntries) {
+        disconnect(entry.destroyed);
+        disconnect(entry.closed);
+        disconnect(entry.minimizedChanged);
+        disconnect(entry.fullScreenChanged);
+        disconnect(entry.maximizedChanged);
+    }
+    m_workspaceLayoutEntries.clear();
+    for (auto &entry : m_automaticWorkspaceLayouts) {
+        disconnect(entry.destroyed);
+    }
+    m_automaticWorkspaceLayouts.clear();
     Release release(this, false);
     const auto root = m_root;
     resetTree();
@@ -738,7 +761,8 @@ bool TransientTileController::layoutTransitionTreeIsCurrent(quint64 generation) 
 
 bool TransientTileController::restoreLayoutMasterWindow(quint64 generation, Window *window, const QUuid &provider)
 {
-    if (!window || window != m_window || provider != m_layoutTransitionProvider || !layoutTransitionTreeIsCurrent(generation)) {
+    if (m_mutating || m_shuttingDown || !window || window != m_window
+        || provider != m_layoutTransitionProvider || !layoutTransitionTreeIsCurrent(generation)) {
         return false;
     }
     window->ref();
@@ -761,10 +785,15 @@ bool TransientTileController::restoreLayoutMasterWindow(quint64 generation, Wind
 
 bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Window *window, const RectF &frame, const QUuid &provider)
 {
-    if (!window || window->isDeleted() || window == m_window || provider != m_layoutTransitionProvider
+    if (m_mutating || m_shuttingDown || !window || window->isDeleted() || window == m_window || provider != m_layoutTransitionProvider
         || !layoutTransitionTreeIsCurrent(generation)
         || window->m_geometryRequestOrigin.layoutTreeGeneration() != generation
         || window->geometryRequestGeneration() == std::numeric_limits<quint64>::max()
+        || !window->readyForPainting() || window->isMinimized() || !window->isMovable() || !window->isResizable()
+        || window->isFullScreen() || window->isRequestedFullScreen()
+        || window->maximizeMode() != MaximizeMode::MaximizeRestore
+        || window->requestedMaximizeMode() != MaximizeMode::MaximizeRestore
+        || window->tile() || window->requestedTile()
         || window->desktops() != QList<VirtualDesktop *>{m_desktop}
         || window->moveResizeOutput() != m_manager->output()
         || window->isInteractiveMoveResize() || frame.isEmpty()) {
@@ -774,6 +803,18 @@ bool TransientTileController::restoreLayoutStackWindow(quint64 generation, Windo
         if (!std::isfinite(value)) {
             return false;
         }
+    }
+    constexpr qreal kMaxLayoutDimension = 32767.0;
+    if (frame.width() > kMaxLayoutDimension || frame.height() > kMaxLayoutDimension
+        || !workspace()->clientArea(MaximizeArea, m_manager->output()).intersects(frame)) {
+        return false;
+    }
+    if (const auto xdg = qobject_cast<XdgToplevelWindow *>(window)) {
+        if (!xdg->isWorkspaceLayoutRestoreTargetFeasible(frame)) {
+            return false;
+        }
+    } else if (window->constrainFrameSize(frame.size()) != frame.size()) {
+        return false;
     }
     window->performMoveResize(frame, Window::MoveResizeMode::MoveResize,
                               Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::LayoutStackRestore, true, 0, {.provider = provider}});
@@ -789,34 +830,86 @@ QSizeF TransientTileController::workspaceLayoutMinimum(Window *window)
     if (const auto xdg = qobject_cast<XdgToplevelWindow *>(window); xdg && xdg->surface()) {
         const qreal scale = xdg->nextTargetScale();
         const qreal clientScale = xdg->surface()->serverScale() * xdg->surface()->compositorToClientScale();
-        const auto fittedMinimum = [scale, clientScale](qreal length) {
-            // The minimum must survive both grids. At 133⅓%, a 160px client minimum
-            // can commit as 159.75px and fail the frame's size constraint.
-            const qreal minimumPixels = std::ceil(length * scale);
-            const qreal clientUnits = std::ceil(std::max(length, (minimumPixels - 0.5) / scale) * clientScale);
-            const qreal fitted = snapToPixels(clientUnits / clientScale, scale);
-            return fitted >= length || qFuzzyCompare(fitted, length)
-                ? fitted
-                : snapToPixels((clientUnits + 1) / clientScale, scale);
-        };
-        return xdg->nextClientSizeToFrameSize(QSizeF(fittedMinimum(minimum.width()), fittedMinimum(minimum.height())));
+        if (std::isfinite(scale) && scale > 0 && std::isfinite(clientScale) && clientScale > 0) {
+            const auto fittedMinimum = [scale, clientScale](qreal length) {
+                // The minimum must survive both grids. At 133⅓%, a 160px client minimum
+                // can commit as 159.75px and fail the frame's size constraint.
+                const qreal minimumPixels = std::ceil(length * scale);
+                const qreal clientUnits = std::ceil(std::max(length, (minimumPixels - 0.5) / scale) * clientScale);
+                const qreal fitted = snapToPixels(clientUnits / clientScale, scale);
+                return fitted >= length || qFuzzyCompare(fitted, length)
+                    ? fitted
+                    : snapToPixels((clientUnits + 1) / clientScale, scale);
+            };
+            return xdg->nextClientSizeToFrameSize(QSizeF(fittedMinimum(minimum.width()), fittedMinimum(minimum.height())));
+        }
     }
     return window->nextClientSizeToFrameSize(minimum);
+}
+
+void TransientTileController::setAutomaticWorkspaceLayout(Window *window, quint64 geometryGeneration)
+{
+    const QUuid id = window->internalId();
+    if (auto it = m_automaticWorkspaceLayouts.find(id); it != m_automaticWorkspaceLayouts.end()) {
+        it->geometryGeneration = geometryGeneration;
+        return;
+    }
+    const auto conn = connect(window, &QObject::destroyed, this, [this, id]() {
+        m_automaticWorkspaceLayouts.remove(id);
+    });
+    m_automaticWorkspaceLayouts.insert(id, {geometryGeneration, conn});
+}
+
+void TransientTileController::clearAutomaticWorkspaceLayout(const QUuid &id)
+{
+    if (auto it = m_automaticWorkspaceLayouts.find(id); it != m_automaticWorkspaceLayouts.end()) {
+        disconnect(it->destroyed);
+        m_automaticWorkspaceLayouts.erase(it);
+    }
+}
+
+bool TransientTileController::hasAutomaticWorkspaceLayout(const Window *window) const
+{
+    if (!window) {
+        return false;
+    }
+    const auto &origin = window->m_geometryRequestOrigin;
+    if (origin.kind != Window::GeometryRequestOrigin::Kind::WorkspaceLayout) {
+        return false;
+    }
+    const auto it = m_automaticWorkspaceLayouts.constFind(window->internalId());
+    return it != m_automaticWorkspaceLayouts.constEnd()
+        && it->geometryGeneration == origin.geometryGeneration;
 }
 
 void TransientTileController::trackWorkspaceLayoutWindow(Window *window, quint64 geometryGeneration, const RectF &target, bool restore)
 {
     const QUuid id = window->internalId();
     if (auto entry = m_workspaceLayoutEntries.find(id); entry != m_workspaceLayoutEntries.end()) {
-        disconnect(entry->destroyed);
-        cancelWorkspaceLayoutBatch(entry->revision);
+        const quint64 oldRevision = entry->revision;
+        cancelWorkspaceLayoutBatch(oldRevision);
     }
     m_workspaceLayoutBatches[m_workspaceLayoutRevision].pending.insert(id);
-    m_workspaceLayoutEntries.insert(id, {window, geometryGeneration, m_workspaceLayoutRevision, target, restore, false, {}});
-    m_workspaceLayoutEntries[id].destroyed = connect(window, &QObject::destroyed, this, [this, id]() {
+    auto &slot = m_workspaceLayoutEntries[id];
+    slot = {window, geometryGeneration, m_workspaceLayoutRevision, target, restore, false, {}, {}, {}, {}, {}};
+    const auto cancelForWindow = [this, id]() {
         const auto entry = m_workspaceLayoutEntries.constFind(id);
         if (entry != m_workspaceLayoutEntries.constEnd()) {
             cancelWorkspaceLayoutBatch(entry->revision);
+        }
+    };
+    const QPointer<Window> guarded(window);
+    slot.destroyed = connect(window, &QObject::destroyed, this, cancelForWindow);
+    slot.closed = connect(window, &Window::closed, this, cancelForWindow);
+    slot.minimizedChanged = connect(window, &Window::minimizedChanged, this, cancelForWindow);
+    slot.fullScreenChanged = connect(window, &Window::fullScreenChanged, this, [guarded, cancelForWindow]() {
+        if (guarded && guarded->isFullScreen()) {
+            cancelForWindow();
+        }
+    });
+    slot.maximizedChanged = connect(window, &Window::maximizedChanged, this, [guarded, cancelForWindow]() {
+        if (guarded && guarded->maximizeMode() != MaximizeRestore) {
+            cancelForWindow();
         }
     });
 }
@@ -826,11 +919,15 @@ void TransientTileController::clearWorkspaceLayoutEntry(const QUuid &id, quint64
     const auto entry = m_workspaceLayoutEntries.find(id);
     if (entry != m_workspaceLayoutEntries.end() && entry->revision == revision) {
         disconnect(entry->destroyed);
+        disconnect(entry->closed);
+        disconnect(entry->minimizedChanged);
+        disconnect(entry->fullScreenChanged);
+        disconnect(entry->maximizedChanged);
         m_workspaceLayoutEntries.erase(entry);
     }
 }
 
-void TransientTileController::settleWorkspaceLayoutWindow(const QUuid &id)
+void TransientTileController::settleWorkspaceLayoutWindow(const QUuid &id, bool queuedSignal)
 {
     const auto entry = m_workspaceLayoutEntries.constFind(id);
     if (entry == m_workspaceLayoutEntries.constEnd()) {
@@ -839,7 +936,7 @@ void TransientTileController::settleWorkspaceLayoutWindow(const QUuid &id)
     const quint64 revision = entry->revision;
     m_workspaceLayoutBatches[revision].pending.remove(id);
     clearWorkspaceLayoutEntry(id, revision);
-    pruneWorkspaceLayoutPending(revision);
+    pruneWorkspaceLayoutPending(revision, queuedSignal);
 }
 
 void TransientTileController::cancelWorkspaceLayoutBatch(quint64 revision)
@@ -849,32 +946,51 @@ void TransientTileController::cancelWorkspaceLayoutBatch(quint64 revision)
         return;
     }
     batch->status = 3;
+    disconnect(batch->providerRetired);
     for (const auto &id : std::as_const(batch->pending)) {
         clearWorkspaceLayoutEntry(id, revision);
     }
     batch->pending.clear();
 }
 
-void TransientTileController::pruneWorkspaceLayoutPending(quint64 revision)
+void TransientTileController::pruneWorkspaceLayoutPending(quint64 revision, bool queuedSignal)
 {
     auto batch = m_workspaceLayoutBatches.find(revision);
     if (batch == m_workspaceLayoutBatches.end() || batch->status != 0 || !batch->pending.isEmpty()) {
         return;
     }
     batch->status = 1;
-    Q_EMIT workspaceLayoutSettled(revision);
+    disconnect(batch->providerRetired);
+    if (queuedSignal) {
+        QMetaObject::invokeMethod(this, [this, revision]() {
+            if (!m_shuttingDown) {
+                Q_EMIT workspaceLayoutSettled(revision);
+            }
+        }, Qt::QueuedConnection);
+    } else {
+        Q_EMIT workspaceLayoutSettled(revision);
+    }
 }
 
 void TransientTileController::commitWorkspaceLayout(Window *window, const QRectF &frame, bool acknowledged, bool hasBuffer,
                                                     const Window::GeometryRequestOrigin &origin)
 {
+    if (m_shuttingDown || !window) {
+        return;
+    }
     auto entry = m_workspaceLayoutEntries.find(window->internalId());
-    if (entry == m_workspaceLayoutEntries.end() || origin.geometryGeneration < entry->geometryGeneration) {
+    if (entry == m_workspaceLayoutEntries.end()) {
         return;
     }
     if (!window->geometryRequestIsCurrent(entry->geometryGeneration)
-        || origin.kind != Window::GeometryRequestOrigin::Kind::WorkspaceLayout
         || window->isFullScreen() || window->maximizeMode() != MaximizeRestore) {
+        cancelWorkspaceLayoutBatch(entry->revision);
+        return;
+    }
+    if (origin.geometryGeneration < entry->geometryGeneration) {
+        return;
+    }
+    if (origin.kind != Window::GeometryRequestOrigin::Kind::WorkspaceLayout) {
         cancelWorkspaceLayoutBatch(entry->revision);
         return;
     }
@@ -915,6 +1031,7 @@ void TransientTileController::commitWorkspaceLayout(Window *window, const QRectF
         return;
     }
     batch->status = 2;
+    disconnect(batch->providerRetired);
     for (const auto &id : std::as_const(batch->pending)) {
         clearWorkspaceLayoutEntry(id, revision);
     }
@@ -985,6 +1102,7 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         Window::GeometryRequestOrigin previousOrigin;
         quint64 geometryGeneration;
         bool minimized;
+        bool wasAutomatic;
     };
     QList<PendingFrame> pending;
     QSet<QUuid> seen;
@@ -1031,7 +1149,8 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         }
         seen.insert(id);
         pending.push_back({window, target, window->moveResizeGeometry(), origin,
-                           window->geometryRequestGeneration(), window->isMinimized()});
+                           window->geometryRequestGeneration(), window->isMinimized(),
+                           hasAutomaticWorkspaceLayout(window)});
     }
 
     const QPointer<TransientTileController> controller(this);
@@ -1042,66 +1161,84 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
             && writer->isProviderRegistered(provider) && ws->outputs().contains(output)
             && VirtualDesktopManager::self()->desktops().contains(desktop) && ws->clientArea(MaximizeArea, output) == area;
     };
-    const Mutation mutation(this);
     const auto memberCurrent = [&](const PendingFrame &entry, quint64 generation) {
         return eligible(entry.window, true) && entry.window->isMinimized() == entry.minimized
             && entry.window->geometryRequestIsCurrent(generation);
     };
     const quint64 revision = ++m_workspaceLayoutRevision;
-    m_workspaceLayoutBatches.insert(revision, {});
-    while (m_workspaceLayoutBatches.size() > 64) {
-        auto oldest = m_workspaceLayoutBatches.begin();
-        while (oldest != m_workspaceLayoutBatches.end() && oldest.value().status == 0) {
-            ++oldest;
+    {
+        const Mutation mutation(this);
+        auto &batch = m_workspaceLayoutBatches[revision];
+        batch.providerRetired = connect(writer, &TransientPlacementWriter::providerRetired, this, [this, revision, provider](const QUuid &retired) {
+            if (retired == provider) {
+                cancelWorkspaceLayoutBatch(revision);
+            }
+        });
+        while (m_workspaceLayoutBatches.size() > 64) {
+            auto oldest = m_workspaceLayoutBatches.begin();
+            while (oldest != m_workspaceLayoutBatches.end() && oldest.value().status == 0) {
+                ++oldest;
+            }
+            if (oldest == m_workspaceLayoutBatches.end()) {
+                break;
+            }
+            disconnect(oldest.value().providerRetired);
+            m_workspaceLayoutBatches.erase(oldest);
         }
-        if (oldest == m_workspaceLayoutBatches.end()) {
-            break;
-        }
-        m_workspaceLayoutBatches.erase(oldest);
-    }
-    auto prune = qScopeGuard([&]() {
-        if (controller) {
-            pruneWorkspaceLayoutPending(revision);
-        }
-    });
-    qsizetype dispatched = 0;
-    auto rollback = qScopeGuard([&]() {
-        if (!controller) {
-            return;
-        }
-        cancelWorkspaceLayoutBatch(revision);
-        // A geometry signal can change another member mid-dispatch. Undo only the
-        // requests this batch still owns, leaving the newer request alone.
-        while (dispatched > 0) {
-            const auto &entry = pending[--dispatched];
-            if (controller && contextOutput && contextDesktop && eligible(entry.window, true)
-                && entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
-                auto origin = entry.previousOrigin;
-                origin.layoutTransition = false;
-                entry.window->performMoveResize(entry.previousTarget, Window::MoveResizeMode::MoveResize, origin);
+        qsizetype dispatched = 0;
+        auto rollback = qScopeGuard([&]() {
+            if (!controller) {
+                return;
+            }
+            cancelWorkspaceLayoutBatch(revision);
+            // A geometry signal can change another member mid-dispatch. Undo only the
+            // requests this batch still owns, leaving the newer request alone.
+            while (dispatched > 0) {
+                const auto &entry = pending[--dispatched];
+                if (controller && contextOutput && contextDesktop && eligible(entry.window, true)
+                    && entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
+                    auto origin = entry.previousOrigin;
+                    if (origin.kind == Window::GeometryRequestOrigin::Kind::Restoration
+                        || origin.kind == Window::GeometryRequestOrigin::Kind::OwnedGeometry
+                        || origin.kind == Window::GeometryRequestOrigin::Kind::Unclassified) {
+                        origin = Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::Ordinary};
+                    }
+                    origin.layoutTransition = false;
+                    if (entry.wasAutomatic && origin.kind == Window::GeometryRequestOrigin::Kind::WorkspaceLayout) {
+                        setAutomaticWorkspaceLayout(entry.window, entry.geometryGeneration + 2);
+                    } else {
+                        clearAutomaticWorkspaceLayout(entry.window->internalId());
+                    }
+                    entry.window->performMoveResize(entry.previousTarget, Window::MoveResizeMode::MoveResize, origin);
+                }
+            }
+        });
+        for (const auto &entry : pending) {
+            if (!current() || !memberCurrent(entry, entry.geometryGeneration)
+                || !targetFeasible(entry.window, entry.target)) {
+                return Result::Superseded;
+            }
+            ++dispatched;
+            trackWorkspaceLayoutWindow(entry.window, entry.geometryGeneration + 1, entry.target, restore);
+            if (restore) {
+                clearAutomaticWorkspaceLayout(entry.window->internalId());
+            } else {
+                setAutomaticWorkspaceLayout(entry.window, entry.geometryGeneration + 1);
+            }
+            entry.window->performMoveResize(entry.target, Window::MoveResizeMode::MoveResize,
+                                            Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::WorkspaceLayout, true, 0, {.provider = provider}});
+            if (!current() || !entry.window || !entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
+                return Result::Superseded;
             }
         }
-    });
-    for (const auto &entry : pending) {
-        if (!current() || !memberCurrent(entry, entry.geometryGeneration)
-            || !targetFeasible(entry.window, entry.target)) {
+        const bool allCurrent = std::ranges::all_of(pending, [&](const auto &entry) {
+            return memberCurrent(entry, entry.geometryGeneration + 1);
+        });
+        if (!allCurrent) {
             return Result::Superseded;
         }
-        ++dispatched;
-        trackWorkspaceLayoutWindow(entry.window, entry.geometryGeneration + 1, entry.target, restore);
-        entry.window->performMoveResize(entry.target, Window::MoveResizeMode::MoveResize,
-                                        Window::GeometryRequestOrigin{Window::GeometryRequestOrigin::Kind::WorkspaceLayout, true, 0, {.provider = provider}});
-        if (!current() || !entry.window || !entry.window->geometryRequestIsCurrent(entry.geometryGeneration + 1)) {
-            return Result::Superseded;
-        }
+        rollback.dismiss();
     }
-    const bool allCurrent = std::ranges::all_of(pending, [&](const auto &entry) {
-        return memberCurrent(entry, entry.geometryGeneration + 1);
-    });
-    if (!allCurrent) {
-        return Result::Superseded;
-    }
-    rollback.dismiss();
     if (revisionOut) {
         *revisionOut = revision;
     }
@@ -1112,12 +1249,11 @@ TransientTileController::Result TransientTileController::applyWorkspaceLayout(Lo
         if (entry.window && m_workspaceLayoutEntries.contains(entry.window->internalId())
             && entry.window->frameGeometry() == entry.window->moveResizeGeometry()
             && !entry.window->workspaceLayoutPendingGeneration(entry.geometryGeneration + 1)) {
-            settleWorkspaceLayoutWindow(entry.window->internalId());
+            settleWorkspaceLayoutWindow(entry.window->internalId(), true);
         }
     }
-    prune.dismiss();
     if (controller) {
-        pruneWorkspaceLayoutPending(revision);
+        pruneWorkspaceLayoutPending(revision, true);
     }
     return Result::Accepted;
 }
@@ -1135,13 +1271,15 @@ TransientTileController::Result TransientTileController::placeStackWindow(quint6
     if (provider != m_window->m_transientOwnership->provider) {
         return Result::Refused;
     }
-    if (!window || window == m_window || window->isDeleted() || !window->isNormalWindow()
+    if (!window || window == m_window || window->isDeleted() || !window->readyForPainting() || !window->isNormalWindow()
         || window->isTransient() || window->isMinimized() || window->hasTransientOwnershipRecord()
         || window->tile() || window->requestedTile()
         || window->desktops().size() != 1 || window->desktops().constFirst() != m_desktop
         || window->moveResizeOutput() != m_manager->output()
         || (!m_activity.isEmpty() && !window->isOnActivity(m_activity))
-        || !window->isMovable() || !window->isResizable() || window->isFullScreen() || window->isInteractiveMoveResize()
+        || !window->isMovable() || !window->isResizable()
+        || window->isFullScreen() || window->isRequestedFullScreen() || window->isInteractiveMoveResize()
+        || window->maximizeMode() != MaximizeMode::MaximizeRestore
         || window->requestedMaximizeMode() != MaximizeMode::MaximizeRestore || !freeOfNativeMembership(window)) {
         return Result::Ineligible;
     }
@@ -1150,7 +1288,8 @@ TransientTileController::Result TransientTileController::placeStackWindow(quint6
             return Result::InvalidGeometry;
         }
     }
-    if (cell.isEmpty() || !workspace()->clientArea(MaximizeArea, m_manager->output()).contains(cell)) {
+    if (cell.isEmpty() || !workspace()->clientArea(MaximizeArea, m_manager->output()).contains(cell)
+        || window->constrainFrameSize(cell.size()) != cell.size()) {
         return Result::InvalidGeometry;
     }
     const auto before = window->geometryRequestGeneration();
@@ -1218,18 +1357,21 @@ TransientTileController::Result TransientTileController::admit(quint64 generatio
     }
     m_ownershipGeneration = ownership;
     window->m_transientOwnership->controller = this;
-    m_windowClosed = connect(window, &Window::closed, this, [this, window, ownership]() {
-        releaseWindow(window, ownership);
+    const QPointer<Window> guardedWindow(window);
+    m_windowClosed = connect(window, &Window::closed, this, [this, guardedWindow, ownership]() {
+        if (guardedWindow) {
+            releaseWindow(guardedWindow, ownership);
+        }
     });
-    m_providerRetired = connect(writer, &TransientPlacementWriter::providerRetired, this, [this, window, provider, ownership](const QUuid &retired) {
-        if (provider == retired) {
-            releaseWindow(window, ownership);
+    m_providerRetired = connect(writer, &TransientPlacementWriter::providerRetired, this, [this, guardedWindow, provider, ownership](const QUuid &retired) {
+        if (provider == retired && guardedWindow) {
+            releaseWindow(guardedWindow, ownership);
         }
     });
     const auto id = window->internalId();
-    m_keyConflict = connect(writer, &TransientPlacementWriter::keyConflict, this, [this, window, id, ownership](const QString &, const QUuid &owner, const QString &token) {
-        if (owner == id && token == QString::number(ownership)) {
-            releaseWindow(window, ownership);
+    m_keyConflict = connect(writer, &TransientPlacementWriter::keyConflict, this, [this, guardedWindow, id, ownership](const QString &, const QUuid &owner, const QString &token) {
+        if (owner == id && token == QString::number(ownership) && guardedWindow) {
+            releaseWindow(guardedWindow, ownership);
         }
     });
     if (!window->activateTransientOwnership(ownership) || !m_tile->addMember(window)) {
