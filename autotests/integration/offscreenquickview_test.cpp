@@ -24,22 +24,31 @@
 #include "scene/surfaceitem.h"
 #include "scene/windowitem.h"
 #include "scene/workspacescene.h"
+#include "utils/memorymap.h"
 #include "wayland/surface.h"
 #include "wayland_server.h"
 #include "window.h"
+#include "workspace.h"
 
 #include <KConfigGroup>
+#include <KWayland/Client/compositor.h>
 #include <KWayland/Client/pointer.h>
+#include <KWayland/Client/region.h>
 #include <KWayland/Client/seat.h>
 #include <KWayland/Client/shm_pool.h>
 #include <KWayland/Client/surface.h>
 #include <QDir>
 #include <QFile>
+#include <QQuickItem>
 #include <QQuickWindow>
+#include <QSGNode>
 #include <QScopeGuard>
 #include <QStandardPaths>
+#include <QTemporaryFile>
+#include <QThreadPool>
 
 #include <optional>
+#include <sys/mman.h>
 #include <type_traits>
 #include <utility>
 
@@ -177,6 +186,12 @@ private Q_SLOTS:
     void testEffectFrame();
     void testRendererRefusesToStart();
     void testCursorCaptureRendererRefusesToStart();
+    void testHideShowKeepsResources();
+    void testLayerCandidatesWithParentTransform();
+    void testTransformedWindowItemPainting();
+    void testLayoutTransitionOffscreenAndCancel();
+    void testMemoryMapSelfMove();
+    void testFailedRenderPopsFramebuffer();
 };
 
 class FailingItemRenderer : public ItemRendererOpenGL
@@ -191,6 +206,14 @@ public:
         return !failBegin && ItemRendererOpenGL::beginFrame(target, viewport);
     }
 
+    bool renderItem(const RenderTarget &renderTarget, const RenderViewport &viewport, Item *item, int mask, const Region &deviceRegion, const WindowPaintData &data, const std::function<bool(Item *)> &filter, const std::function<bool(Item *)> &holeFilter) override
+    {
+        if (failRender) {
+            return false;
+        }
+        return ItemRendererOpenGL::renderItem(renderTarget, viewport, item, mask, deviceRegion, data, filter, holeFilter);
+    }
+
     void endFrame() override
     {
         ++endCount;
@@ -200,6 +223,7 @@ public:
     int beginCount = 0;
     int endCount = 0;
     bool failBegin = false;
+    bool failRender = false;
     bool sawRenderTarget = false;
 };
 
@@ -638,6 +662,275 @@ void OffscreenQuickViewTest::testEffectFrame()
     QTRY_COMPARE(grab().pixelColor(edge), QColor(Qt::blue));
     frame.render(target.value(), viewport.value(), Region::infinite(), 1, 1);
     QTRY_COMPARE(grab().pixelColor(edge), QColor(Qt::black));
+}
+
+void OffscreenQuickViewTest::testHideShowKeepsResources()
+{
+    class ResourceTrackingItem : public QQuickItem
+    {
+    public:
+        struct TrackingNode : public QSGNode
+        {
+            explicit TrackingNode(int *counter)
+                : destroyedCounter(counter)
+            {
+            }
+            ~TrackingNode() override
+            {
+                ++(*destroyedCounter);
+            }
+            int *destroyedCounter;
+        };
+
+        explicit ResourceTrackingItem(QQuickItem *parent)
+            : QQuickItem(parent)
+        {
+            setFlag(ItemHasContents);
+        }
+
+        QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override
+        {
+            return oldNode ? oldNode : new TrackingNode(&nodeDestroyedCount);
+        }
+
+        void releaseResources() override
+        {
+            ++releasedCount;
+        }
+
+        int releasedCount = 0;
+        int nodeDestroyedCount = 0;
+    };
+
+    OffscreenQuickView view(OffscreenQuickView::ExportMode::Texture, false);
+    view.setAutomaticRepaint(false);
+    view.setAutomaticFrame(false);
+    view.setGeometry(Rect(0, 0, 200, 100));
+    view.window()->setColor(Qt::red);
+    ResourceTrackingItem tracker(view.contentItem());
+    tracker.setSize(QSizeF(200, 100));
+    view.update(nullptr);
+    QCOMPARE(tracker.releasedCount, 0);
+    QCOMPARE(tracker.nodeDestroyedCount, 0);
+
+    auto *output = workspace()->outputs().constFirst();
+    auto *loop = output->backendOutput()->renderLoop();
+    loop->inhibit();
+    const auto unlockLoop = qScopeGuard([loop]() {
+        loop->uninhibit();
+    });
+
+    QCoreApplication::processEvents();
+
+    auto backend = dynamic_cast<EglBackend *>(Compositor::self()->backend());
+    QVERIFY(backend && backend->openglContext());
+    QVERIFY(backend->openglContext()->makeCurrent());
+    const ::EGLContext liveContext = eglGetCurrentContext();
+    QVERIFY(liveContext != EGL_NO_CONTEXT);
+
+    view.hide();
+    view.show();
+    QTest::qWait(20);
+
+    QVERIFY(view.isVisible());
+    QCOMPARE(eglGetCurrentContext(), liveContext);
+    QCOMPARE(tracker.releasedCount, 0);
+    QCOMPARE(tracker.nodeDestroyedCount, 0);
+}
+
+void OffscreenQuickViewTest::testLayerCandidatesWithParentTransform()
+{
+    auto scene = effects->scene();
+    QTRY_VERIFY(!scene->sceneViews().empty());
+    auto view = scene->sceneViews().front();
+    QVERIFY(!effects->blocksDirectScanout());
+
+    Item *cursor = scene->cursorItem();
+    const bool cursorWasVisible = cursor->isVisible();
+    cursor->setVisible(false);
+    const auto restoreCursor = qScopeGuard([cursor, cursorWasVisible] {
+        cursor->setVisible(cursorWasVisible);
+    });
+
+    auto buffer = new LayerCandidateBuffer(view->viewport().size().toSize());
+    LayerCandidateSurface background(scene->overlayItem(), buffer);
+    Item foreground(scene->overlayItem());
+    foreground.setZ(1);
+    foreground.setTransform(QTransform::fromTranslate(10, 0));
+    LayerCandidateSurface foregroundSurface(&foreground, buffer);
+    buffer->drop();
+
+    view->prePaint();
+    const auto layers = scene->layerCandidates(2);
+    view->postPaint();
+    QCOMPARE(layers, QList<Item *>{scene->containerItem()});
+}
+
+void OffscreenQuickViewTest::testTransformedWindowItemPainting()
+{
+    QVERIFY(Test::setupWaylandConnection());
+    Item *cursor = effects->scene()->cursorItem();
+    const bool cursorWasVisible = cursor->isVisible();
+    cursor->setVisible(false);
+    const auto restoreCursor = qScopeGuard([cursor, cursorWasVisible] {
+        cursor->setVisible(cursorWasVisible);
+    });
+
+    auto lowerSurface = Test::createSurface();
+    auto lowerToplevel = Test::createXdgToplevelSurface(lowerSurface.get());
+    Window *lower = Test::renderAndWaitForShown(lowerSurface.get(), QSize(200, 100), Qt::red);
+    QVERIFY(lower);
+    lower->move(QPointF(0, 0));
+
+    auto upperSurface = Test::createSurface();
+    auto upperToplevel = Test::createXdgToplevelSurface(upperSurface.get());
+    auto opaqueRegion = Test::waylandCompositor()->createRegion(QRegion(0, 0, 200, 100));
+    upperSurface->setOpaqueRegion(opaqueRegion.get());
+    Window *upper = Test::renderAndWaitForShown(upperSurface.get(), QSize(200, 100), Qt::blue);
+    QVERIFY(upper);
+    upper->move(QPointF(0, 0));
+    workspace()->raiseWindow(upper);
+    QVERIFY(!upper->windowItem()->surfaceItem()->opaque().isEmpty());
+
+    auto *output = upper->output();
+    const auto grab = [output]() {
+        return grabOutput(output);
+    };
+    const QPoint coveredSample(100, 50);
+    const QPoint shiftedSample(300, 50);
+    QTRY_COMPARE(grab().pixelColor(coveredSample), QColor(Qt::blue));
+
+    const auto resetTransform = qScopeGuard([upper]() {
+        if (upper && upper->windowItem()) {
+            upper->windowItem()->setTransform(QTransform());
+        }
+    });
+    QSignalSpy frameRendered(effects->scene(), &WorkspaceScene::frameRendered);
+    upper->windowItem()->setTransform(QTransform::fromTranslate(200, 0));
+    QVERIFY(frameRendered.wait());
+
+    const QImage frame = grab();
+    QCOMPARE(frame.pixelColor(coveredSample), QColor(Qt::red));
+    QCOMPARE(frame.pixelColor(shiftedSample), QColor(Qt::blue));
+}
+
+void OffscreenQuickViewTest::testLayoutTransitionOffscreenAndCancel()
+{
+    using namespace std::chrono_literals;
+    QVERIFY(Test::setupWaylandConnection());
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(200, 100), Qt::blue);
+    QVERIFY(window);
+    QVERIFY(window->windowItem());
+
+    auto *scene = kwinApp()->scene();
+    auto *view = scene->sceneViews().front();
+    auto *output = view->logicalOutput();
+    auto *outputLoop = output->backendOutput()->renderLoop();
+    outputLoop->inhibit();
+    const auto unlockLoop = qScopeGuard([outputLoop]() {
+        outputLoop->uninhibit();
+    });
+    RenderLoop testLoop(nullptr);
+    const auto base = std::chrono::steady_clock::now().time_since_epoch() + 1h;
+    const auto present = [&](std::chrono::nanoseconds time) {
+        scene->containerItem()->prepareFrame(view, output, time);
+        testLoop.prepareNewFrame();
+        OutputFrame frame(&testLoop, 16'666'667ns);
+        scene->frame(view, &frame);
+        testLoop.newFramePrepared();
+        frame.presented(time, PresentationMode::VSync);
+    };
+
+    // 1. Single-output off-screen pose must not start a transition that stalls off-viewport.
+    const RectF offscreen(1280, 100, 200, 100);
+    window->move(offscreen.topLeft());
+    QCOMPARE(window->frameGeometry(), offscreen);
+    present(base);
+
+    const RectF onscreen(0, 0, 200, 100);
+    window->move(onscreen.topLeft());
+    QCOMPARE(window->frameGeometry(), onscreen);
+    Q_EMIT window->layoutTransitionRequested(offscreen, onscreen);
+    QVERIFY(window->windowItem()->transform().isIdentity());
+    QVERIFY(window->windowItem()->layoutTransitionInputTransform().isIdentity());
+
+    // 2. Non-transition frameGeometryChanged must immediately cancel an active transition.
+    present(base + 16ms);
+    const RectF target(100, 100, 200, 100);
+    window->move(target.topLeft());
+    QCOMPARE(window->frameGeometry(), target);
+    Q_EMIT window->layoutTransitionRequested(onscreen, target);
+    QVERIFY(!window->windowItem()->transform().isIdentity());
+    QVERIFY(!window->windowItem()->layoutTransitionInputTransform().isIdentity());
+
+    window->move(QPointF(50, 50));
+    QCOMPARE(window->frameGeometry(), RectF(50, 50, 200, 100));
+    QVERIFY(window->windowItem()->transform().isIdentity());
+    QVERIFY(window->windowItem()->layoutTransitionInputTransform().isIdentity());
+}
+
+void OffscreenQuickViewTest::testMemoryMapSelfMove()
+{
+    QTemporaryFile file;
+    QVERIFY(file.open());
+    QVERIFY(file.resize(4096));
+
+    MemoryMap invalid(-4096, PROT_READ | PROT_WRITE, MAP_SHARED, file.handle(), 0);
+    QVERIFY(!invalid.isValid());
+    QCOMPARE(invalid.size(), 0);
+
+    MemoryMap map(4096, PROT_READ | PROT_WRITE, MAP_SHARED, file.handle(), 0);
+    QVERIFY(map.isValid());
+    QCOMPARE(map.size(), 4096);
+    auto *bytes = static_cast<uint8_t *>(map.data());
+    bytes[0] = 0x42;
+
+    MemoryMap *self = &map;
+    map = std::move(*self);
+    QThreadPool::globalInstance()->waitForDone();
+
+    QVERIFY(map.isValid());
+    QCOMPARE(map.size(), 4096);
+    QCOMPARE(msync(map.data(), 4096, MS_ASYNC), 0);
+    QCOMPARE(static_cast<uint8_t *>(map.data())[0], uint8_t(0x42));
+}
+
+void OffscreenQuickViewTest::testFailedRenderPopsFramebuffer()
+{
+    QVERIFY(Test::setupWaylandConnection());
+    auto surface = Test::createSurface();
+    auto toplevel = Test::createXdgToplevelSurface(surface.get());
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(200, 100), Qt::blue);
+    QVERIFY(window);
+
+    auto scene = kwinApp()->scene();
+    auto device = Compositor::self()->primaryDevice();
+    auto output = window->output();
+    auto loop = output->backendOutput()->renderLoop();
+    auto loopState = RenderLoopPrivate::get(loop);
+    QTRY_COMPARE(loopState->pendingFrameCount, 0);
+
+    auto failingRenderer = std::make_unique<FailingItemRenderer>(device);
+    auto renderer = failingRenderer.get();
+    scene->attachRenderer(device, std::move(failingRenderer));
+    const auto restoreRenderer = qScopeGuard([scene, device]() {
+        scene->attachRenderer(device, std::make_unique<ItemRendererOpenGL>(device));
+    });
+    loop->inhibit();
+    const auto resumeLoop = qScopeGuard([loop]() {
+        loop->uninhibit();
+    });
+
+    const auto previousFramebuffer = renderer->context()->currentFramebuffer();
+    renderer->failRender = true;
+    scene->addRepaintFull();
+    loopState->dispatch();
+
+    QCOMPARE(renderer->beginCount, 1);
+    QCOMPARE(renderer->endCount, 1);
+    QCOMPARE(renderer->context()->currentFramebuffer(), previousFramebuffer);
 }
 
 } // namespace KWin

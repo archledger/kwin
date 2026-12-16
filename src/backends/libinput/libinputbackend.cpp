@@ -14,10 +14,14 @@ namespace KWin
 LibinputBackend::LibinputBackend(Session *session, QObject *parent)
     : InputBackend(parent)
 {
+    m_connection = LibInput::Connection::create(session);
+    if (!m_connection) {
+        return;
+    }
+
     m_thread.setObjectName(QStringLiteral("libinput-connection"));
     m_thread.start();
 
-    m_connection = LibInput::Connection::create(session);
     m_connection->moveToThread(&m_thread);
 
     connect(m_connection, &LibInput::Connection::eventsRead, this, [this]() {
@@ -32,6 +36,9 @@ LibinputBackend::LibinputBackend(Session *session, QObject *parent)
 
 LibinputBackend::~LibinputBackend()
 {
+    if (!m_connection) {
+        return;
+    }
     // Notify the main thread about removed input devices. The deviceRemoved() signal cannot
     // be emitted from the connection thread otherwise it will be queued, which we don't want.
     const auto devices = m_connection->devices();
@@ -46,12 +53,18 @@ LibinputBackend::~LibinputBackend()
 
 void LibinputBackend::initialize()
 {
+    if (!m_connection) {
+        return;
+    }
     m_connection->setInputConfig(config());
     m_connection->setup();
 }
 
 void LibinputBackend::updateScreens()
 {
+    if (!m_connection) {
+        return;
+    }
     m_connection->updateScreens();
     // The first screen update finishes InputRedirection::setupWorkspace(), after
     // handlers, filters and the tablet-mode spy exist. Replay on our main thread.

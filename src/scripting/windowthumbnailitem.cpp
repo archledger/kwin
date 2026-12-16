@@ -28,9 +28,43 @@
 #include <QRunnable>
 #include <QSGImageNode>
 #include <QSGTextureProvider>
+#include <QScopeGuard>
 
 namespace KWin
 {
+
+namespace
+{
+
+RectF untransformedVisibleGeometry(const Window *window)
+{
+    if (const WindowItem *item = window->windowItem()) {
+        return item->boundingRect().translated(item->position());
+    }
+    return window->visibleGeometry();
+}
+
+WindowPaintData untransformedWindowPaintData(const WindowItem *windowItem)
+{
+    WindowPaintData data;
+    if (!windowItem) {
+        return data;
+    }
+    const QTransform transform = windowItem->transform();
+    if (!transform.isIdentity() && transform.type() <= QTransform::TxScale) {
+        bool invertible = false;
+        const QTransform inverted = transform.inverted(&invertible);
+        if (invertible) {
+            data.setXScale(inverted.m11());
+            data.setYScale(inverted.m22());
+            data.setXTranslation(inverted.dx());
+            data.setYTranslation(inverted.dy());
+        }
+    }
+    return data;
+}
+
+} // namespace
 
 static bool useGlThumbnails()
 {
@@ -42,7 +76,7 @@ WindowThumbnailSource::WindowThumbnailSource(RenderDevice *device, QQuickWindow 
     : m_view(view)
     , m_handle(handle)
     , m_renderDevice(device)
-    , m_context(device->eglContext())
+    , m_context(device ? device->eglContext() : nullptr)
 {
     connect(handle, &Window::frameGeometryChanged, this, [this]() {
         m_dirty = true;
@@ -67,12 +101,19 @@ WindowThumbnailSource::~WindowThumbnailSource()
     if (!m_offscreenTexture) {
         return;
     }
+    auto context = m_context;
+    if ((!context || context->isFailed()) && m_renderDevice) {
+        context = m_renderDevice->eglContext();
+    }
     const bool hasContext = QOpenGLContext::currentContext()
-        || m_context->makeCurrent();
+        || (context && context->makeCurrent());
+    if (hasContext && m_context && EglContext::currentContext() && !m_context->isCompatibleWith(EglContext::currentContext())) {
+        EglContext::currentContext()->doneCurrent();
+    }
     m_offscreenTarget.reset();
     m_offscreenTexture.reset();
 
-    if (m_acquireFence && hasContext) {
+    if (m_acquireFence && (QOpenGLContext::currentContext() || EglContext::currentContext())) {
         glDeleteSync(m_acquireFence);
         m_acquireFence = 0;
     }
@@ -116,21 +157,50 @@ WindowThumbnailSource::Frame WindowThumbnailSource::acquire()
 
 void WindowThumbnailSource::update()
 {
-    if (m_acquireFence || !m_dirty || !m_handle) {
+    if (m_acquireFence || !m_dirty || !m_handle || !m_renderDevice) {
         return;
     }
     Q_ASSERT(m_view);
 
-    const RectF geometry = m_handle->visibleGeometry();
+    WindowItem *windowItem = m_handle->windowItem();
+    if (!windowItem) {
+        return;
+    }
+
+    const RectF geometry = untransformedVisibleGeometry(m_handle);
     const qreal devicePixelRatio = m_view->devicePixelRatio();
     const QSize textureSize = geometry.toAlignedRect().size() * devicePixelRatio;
+    if (textureSize.isEmpty()) {
+        return;
+    }
 
     const auto context = m_renderDevice->eglContext();
     if (!context || !context->makeCurrent()) {
         return;
     }
 
+    if (m_context != context) {
+        if (m_offscreenTexture) {
+            const bool compatible = m_context && m_context->isCompatibleWith(context.get());
+            if (!compatible) {
+                context->doneCurrent();
+            }
+            m_offscreenTarget.reset();
+            m_offscreenTexture.reset();
+            if (m_acquireFence && compatible) {
+                glDeleteSync(m_acquireFence);
+            }
+            m_acquireFence = 0;
+            if (!compatible && !context->makeCurrent()) {
+                m_context.reset();
+                return;
+            }
+        }
+        m_context = context;
+    }
+
     if (!m_offscreenTexture || m_offscreenTexture->size() != textureSize) {
+        m_offscreenTarget.reset();
         m_offscreenTexture = GLTexture::allocate(GL_RGBA8, textureSize);
         if (!m_offscreenTexture) {
             return;
@@ -139,6 +209,11 @@ void WindowThumbnailSource::update()
         m_offscreenTexture->setFilter(GL_LINEAR);
         m_offscreenTexture->setWrapMode(GL_CLAMP_TO_EDGE);
         m_offscreenTarget = std::make_unique<GLFramebuffer>(m_offscreenTexture.get());
+        if (!m_offscreenTarget->valid()) {
+            m_offscreenTarget.reset();
+            m_offscreenTexture.reset();
+            return;
+        }
     }
 
     RenderTarget offscreenRenderTarget(m_offscreenTarget.get());
@@ -149,14 +224,24 @@ void WindowThumbnailSource::update()
     // frame, which is not ideal, but it is acceptable for things such as thumbnails.
     const int mask = Scene::PAINT_WINDOW_TRANSFORMED;
     ItemRenderer *renderer = kwinApp()->scene()->renderer(m_renderDevice);
-    if (!renderer->beginFrame(offscreenRenderTarget, offscreenViewport)) {
+    if (!renderer) {
         return;
     }
-    renderer->renderBackground(offscreenRenderTarget, offscreenViewport, offscreenRenderTarget.transformedRect());
-    if (!renderer->renderItem(offscreenRenderTarget, offscreenViewport, m_handle->windowItem(), mask, Region::infinite(), WindowPaintData{}, {}, {})) {
-        return;
+    {
+        if (!renderer->beginFrame(offscreenRenderTarget, offscreenViewport)) {
+            return;
+        }
+        const auto endFrame = qScopeGuard([renderer, context]() {
+            if (EglContext::currentContext() == context.get() || (context && context->makeCurrent())) {
+                renderer->endFrame();
+            }
+        });
+        renderer->renderBackground(offscreenRenderTarget, offscreenViewport, offscreenRenderTarget.transformedRect());
+        const WindowPaintData data = untransformedWindowPaintData(windowItem);
+        if (!renderer->renderItem(offscreenRenderTarget, offscreenViewport, windowItem, mask, Region::infinite(), data, {}, {})) {
+            return;
+        }
     }
-    renderer->endFrame();
 
     // The fence is needed to avoid the case where qtquick renderer starts using
     // the texture while all rendering commands to it haven't completed yet.
@@ -420,7 +505,7 @@ RectF WindowThumbnailItem::paintedRect() const
         return RectF();
     }
 
-    const RectF visibleGeometry = m_client->visibleGeometry();
+    const RectF visibleGeometry = untransformedVisibleGeometry(m_client);
     const RectF frameGeometry = m_client->frameGeometry();
     const QSizeF scaled = QSizeF(frameGeometry.size()).scaled(boundingRect().size(), Qt::KeepAspectRatio);
 

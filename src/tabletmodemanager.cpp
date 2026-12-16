@@ -130,15 +130,16 @@ void KWin::TabletModeManager::refreshSettings()
     KConfigGroup cg = kwinSettings->group(QStringLiteral("Input"));
     const QString tabletModeConfig = cg.readPathEntry("TabletMode", QStringLiteral("auto"));
     const bool oldEffectiveTabletMode = effectiveTabletMode();
+    const bool oldAvailable = isTabletModeAvailable();
     if (tabletModeConfig == QLatin1StringView("on")) {
         m_configuredMode = ConfiguredMode::On;
-        if (!m_detecting) {
-            Q_EMIT tabletModeAvailableChanged(true);
-        }
     } else if (tabletModeConfig == QLatin1StringView("off")) {
         m_configuredMode = ConfiguredMode::Off;
     } else {
         m_configuredMode = ConfiguredMode::Auto;
+    }
+    if (isTabletModeAvailable() != oldAvailable) {
+        Q_EMIT tabletModeAvailableChanged(isTabletModeAvailable());
     }
     if (effectiveTabletMode() != oldEffectiveTabletMode) {
         Q_EMIT tabletModeChanged(effectiveTabletMode());
@@ -147,22 +148,46 @@ void KWin::TabletModeManager::refreshSettings()
 
 void KWin::TabletModeManager::hasTabletModeInputChanged(bool set)
 {
+    const auto childObjects = children();
     if (set) {
-        input()->installInputEventSpy(new TabletModeSwitchEventSpy(this));
+        TabletModeSwitchEventSpy *existingSwitchSpy = nullptr;
+        for (QObject *child : childObjects) {
+            if (auto *touchpadSpy = dynamic_cast<TabletModeTouchpadRemovedSpy *>(child)) {
+                delete touchpadSpy;
+            } else if (auto *switchSpy = dynamic_cast<TabletModeSwitchEventSpy *>(child)) {
+                if (!existingSwitchSpy) {
+                    existingSwitchSpy = switchSpy;
+                } else {
+                    delete switchSpy;
+                }
+            }
+        }
+        if (!existingSwitchSpy) {
+            input()->installInputEventSpy(new TabletModeSwitchEventSpy(this));
+        }
         setTabletModeAvailable(true);
     } else {
-        auto spy = new TabletModeTouchpadRemovedSpy(this);
-        connect(input(), &InputRedirection::hasTabletModeSwitchChanged, spy, [spy](bool set) {
-            if (set) {
-                spy->deleteLater();
+        TabletModeTouchpadRemovedSpy *existingTouchpadSpy = nullptr;
+        for (QObject *child : childObjects) {
+            if (auto *switchSpy = dynamic_cast<TabletModeSwitchEventSpy *>(child)) {
+                delete switchSpy;
+            } else if (auto *touchpadSpy = dynamic_cast<TabletModeTouchpadRemovedSpy *>(child)) {
+                if (!existingTouchpadSpy) {
+                    existingTouchpadSpy = touchpadSpy;
+                } else {
+                    delete touchpadSpy;
+                }
             }
-        });
+        }
+        if (!existingTouchpadSpy) {
+            new TabletModeTouchpadRemovedSpy(this);
+        }
     }
 }
 
 bool TabletModeManager::isTabletModeAvailable() const
 {
-    return m_detecting;
+    return m_configuredMode == ConfiguredMode::On || m_detecting;
 }
 
 bool TabletModeManager::effectiveTabletMode() const
@@ -202,8 +227,11 @@ void KWin::TabletModeManager::setTabletModeAvailable(bool detecting)
         return;
     }
 
+    const bool oldAvailable = isTabletModeAvailable();
     m_detecting = detecting;
-    Q_EMIT tabletModeAvailableChanged(isTabletModeAvailable());
+    if (isTabletModeAvailable() != oldAvailable) {
+        Q_EMIT tabletModeAvailableChanged(isTabletModeAvailable());
+    }
 }
 
 KWin::TabletModeManager::ConfiguredMode KWin::TabletModeManager::configuredMode() const

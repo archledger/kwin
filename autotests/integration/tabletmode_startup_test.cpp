@@ -88,6 +88,9 @@ private Q_SLOTS:
     void testRelativeStartupPosition();
     void testSwitchState_data();
     void testSwitchState();
+    void testSwitchReattachDoesNotLeakSpies();
+    void testConfiguredModeAvailability();
+    void testHeadlessTabletToolDoesNotCrash();
 
 private:
     StartupTabletSwitch m_switch;
@@ -107,8 +110,10 @@ void TabletModeStartupTest::initTestCase()
     auto app = qobject_cast<WaylandTestApplication *>(kwinApp());
     QVERIFY(app);
     qputenv("KWIN_LIBINPUT_NO_PLUGINS", "1");
+    app->setConfig(KSharedConfig::openConfig(QStringLiteral("startup-kwinrc"), KConfig::SimpleConfig));
     app->setInputConfig(KSharedConfig::openConfig(QStringLiteral("startup-inputrc"), KConfig::SimpleConfig));
     KConfigGroup(kwinApp()->config(), QStringLiteral("Input")).writeEntry("TabletMode", "auto");
+    kwinApp()->config()->sync();
     KConfigGroup(kwinApp()->inputConfig(), QStringLiteral("Tablet")).writeEntry("SyncWithMouse", false);
     connect(app, &WaylandTestApplication::inputDevicesCreated, this, [this]() {
         m_beforeManager = input() && !kwinApp()->tabletModeManager();
@@ -236,6 +241,90 @@ void TabletModeStartupTest::testSwitchState()
     QCOMPARE(manager->effectiveTabletMode(), tablet);
     QCOMPARE(changed.count(), 1);
     QVERIFY(manager->isTabletModeAvailable());
+}
+
+void TabletModeStartupTest::testSwitchReattachDoesNotLeakSpies()
+{
+    auto manager = kwinApp()->tabletModeManager();
+    QVERIFY(manager);
+    const qsizetype baselineChildren = manager->children().size();
+
+    for (int i = 0; i < 5; ++i) {
+        input()->removeInputDevice(&m_switch);
+        QVERIFY(!input()->hasTabletModeSwitch());
+        input()->addInputDevice(&m_switch);
+        QVERIFY(input()->hasTabletModeSwitch());
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCOMPARE(manager->children().size(), baselineChildren);
+
+    Q_EMIT m_switch.switchToggle(SwitchState::Off, std::chrono::microseconds(10), &m_switch);
+    QSignalSpy changed(manager, &TabletModeManager::tabletModeChanged);
+    Q_EMIT m_switch.switchToggle(SwitchState::On, std::chrono::microseconds(11), &m_switch);
+    QCOMPARE(manager->isTablet(), true);
+    QCOMPARE(changed.count(), 1);
+    Q_EMIT m_switch.switchToggle(SwitchState::Off, std::chrono::microseconds(12), &m_switch);
+    QCOMPARE(manager->isTablet(), false);
+}
+
+void TabletModeStartupTest::testConfiguredModeAvailability()
+{
+    auto manager = kwinApp()->tabletModeManager();
+    QVERIFY(manager);
+
+    input()->removeInputDevice(&m_switch);
+    const auto restoreSwitch = qScopeGuard([this]() {
+        auto cfg = KConfigGroup(kwinApp()->config(), QStringLiteral("Input"));
+        cfg.writeEntry("TabletMode", "auto", KConfigBase::Notify);
+        kwinApp()->config()->sync();
+        QCoreApplication::processEvents();
+        input()->addInputDevice(&m_switch);
+    });
+    QVERIFY(!manager->isTabletModeAvailable());
+
+    QSignalSpy availableSpy(manager, &TabletModeManager::tabletModeAvailableChanged);
+    KConfigGroup cg(kwinApp()->config(), QStringLiteral("Input"));
+    cg.writeEntry("TabletMode", "on", KConfigBase::Notify);
+    kwinApp()->config()->sync();
+    QTRY_COMPARE(availableSpy.count(), 1);
+    QCOMPARE(availableSpy.last().at(0).toBool(), true);
+    QVERIFY(manager->isTabletModeAvailable());
+    QVERIFY(manager->effectiveTabletMode());
+
+    cg.writeEntry("TabletMode", "auto", KConfigBase::Notify);
+    kwinApp()->config()->sync();
+    QTRY_COMPARE(availableSpy.count(), 2);
+    QCOMPARE(availableSpy.last().at(0).toBool(), false);
+    QVERIFY(!manager->isTabletModeAvailable());
+    QVERIFY(!manager->effectiveTabletMode());
+}
+
+void TabletModeStartupTest::testHeadlessTabletToolDoesNotCrash()
+{
+    QVERIFY(m_device);
+    QVERIFY(m_nativeContext);
+    LogicalOutput *oldActive = workspace()->activeOutput();
+    BackendOutput *oldDeviceOutput = m_device->output();
+    const bool oldRelative = m_device->tabletToolIsRelative();
+    const auto restore = qScopeGuard([this, oldActive, oldDeviceOutput, oldRelative]() {
+        m_device->setTabletToolRelative(oldRelative);
+        m_device->setOutput(oldDeviceOutput);
+        workspace()->setActiveOutput(oldActive);
+    });
+
+    m_device->setTabletToolRelative(false);
+    m_device->setOutput(nullptr);
+    workspace()->setActiveOutput(static_cast<LogicalOutput *>(nullptr));
+    QCOMPARE(workspace()->activeOutput(), nullptr);
+
+    QSignalSpy proximitySpy(m_device.data(), &InputDevice::tabletToolProximityEvent);
+    auto event = std::make_unique<libinput_event>();
+    event->type = LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY;
+    event->device = m_nativeTablet.get();
+    event->time = std::chrono::microseconds(42);
+    mockLibinputEnqueueEvent(m_nativeContext, std::move(event));
+    QTRY_COMPARE(proximitySpy.count(), 1);
+    QCOMPARE(proximitySpy.first().at(0).toPointF(), QPointF());
 }
 
 WAYLANDTEST_MAIN(TabletModeStartupTest)
