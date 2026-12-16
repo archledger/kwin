@@ -91,11 +91,18 @@ QColor ColorPickerEffect::pick()
             QDBusConnection::sessionBus().send(m_replyMessage.createErrorReply(QStringLiteral("org.kde.kwin.ColorPicker.Error.Cancelled"), "Color picking got cancelled"));
             setPicking(false);
         } else {
-            const auto turnOffPicking = qScopeGuard([this] {
+            bool replied = false;
+            const auto turnOffPicking = qScopeGuard([this, &replied] {
+                if (!replied) {
+                    QDBusConnection::sessionBus().send(m_replyMessage.createErrorReply(QDBusError::Failed, QStringLiteral("Color picking failed")));
+                }
                 setPicking(false);
             });
 
             const auto device = Compositor::self()->primaryDevice();
+            if (!device) {
+                return;
+            }
             const auto context = device->eglContext();
             if (!context || !context->makeCurrent()) {
                 return;
@@ -124,7 +131,7 @@ QColor ColorPickerEffect::pick()
                 return;
             }
             ColorPickerSceneView sceneView(kwinApp()->scene(), screen, &layer, device);
-            auto cursorView = std::make_unique<ItemTreeView>(&sceneView, kwinApp()->scene()->cursorItem(), workspace()->outputs().front(), nullptr, nullptr);
+            auto cursorView = std::make_unique<ItemTreeView>(&sceneView, kwinApp()->scene()->cursorItem(), screen, nullptr, nullptr);
             cursorView->setExclusive(true);
             const Rect pixelDamage = Rect(QPoint(), QSize(1, 1));
             sceneView.setViewport(RectF(p, QSizeF(1, 1)));
@@ -132,6 +139,7 @@ QColor ColorPickerEffect::pick()
             const auto result = sceneView.paint(beginInfo->renderTarget, QPoint(), pixelDamage);
             sceneView.postPaint();
             if (result == PaintResult::NotStarted) {
+                replied = true;
                 QDBusConnection::sessionBus().send(m_replyMessage.createErrorReply(QDBusError::Failed, QStringLiteral("Could not render the requested pixel")));
                 return;
             }
@@ -144,6 +152,7 @@ QColor ColorPickerEffect::pick()
             context->glReadnPixels(0, 0, snapshot.width(), snapshot.height(), GL_RGBA, GL_UNSIGNED_BYTE, snapshot.sizeInBytes(), static_cast<GLvoid *>(snapshot.bits()));
             GLFramebuffer::popFramebuffer();
 
+            replied = true;
             QDBusConnection::sessionBus().send(m_replyMessage.createReply(snapshot.pixelColor(0, 0)));
         }
     });

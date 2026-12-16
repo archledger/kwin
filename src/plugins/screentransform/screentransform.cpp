@@ -91,9 +91,17 @@ void ScreenTransformEffect::addScreen(LogicalOutput *screen)
             m_capturing = false;
         });
 
-        effects->makeOpenGLContextCurrent();
+        if (!effects->makeOpenGLContextCurrent()) {
+            m_states.remove(screen);
+            return;
+        }
         auto texture = GLTexture::allocate(GL_RGBA16F, screen->pixelSize());
         if (!texture) {
+            m_states.remove(screen);
+            return;
+        }
+        auto framebuffer = std::make_unique<GLFramebuffer>(texture.get());
+        if (!framebuffer->valid()) {
             m_states.remove(screen);
             return;
         }
@@ -104,7 +112,7 @@ void ScreenTransformEffect::addScreen(LogicalOutput *screen)
         state.m_timeLine.setEasingCurve(QEasingCurve::InOutCubic);
         state.m_angle = transformAngle(changeSet->transform.value(), state.m_oldTransform);
         state.m_prev.texture = std::move(texture);
-        state.m_prev.framebuffer = std::make_unique<GLFramebuffer>(state.m_prev.texture.get());
+        state.m_prev.framebuffer = std::move(framebuffer);
         RenderTarget renderTarget(state.m_prev.framebuffer.get(), screen->blendingColor());
 
         Scene *scene = effects->scene();
@@ -221,16 +229,23 @@ bool ScreenTransformEffect::paintScreen(const RenderTarget &renderTarget, const 
             return false;
         }
         it->m_current.framebuffer = std::make_unique<GLFramebuffer>(it->m_current.texture.get());
+        if (!it->m_current.framebuffer->valid()) {
+            m_states.remove(screen);
+            return false;
+        }
     }
 
     RenderTarget fboRenderTarget(it->m_current.framebuffer.get(), renderTarget.colorDescription());
     RenderViewport fboViewport(viewport.renderRect(), viewport.scale(), fboRenderTarget, QPoint());
 
     GLFramebuffer::pushFramebuffer(it->m_current.framebuffer.get());
-    if (!effects->paintScreen(fboRenderTarget, fboViewport, mask, deviceRegion, screen)) {
+    const bool painted = effects->paintScreen(fboRenderTarget, fboViewport, mask, deviceRegion, screen);
+    if (EglContext::currentContext()) {
+        GLFramebuffer::popFramebuffer();
+    }
+    if (!painted) {
         return false;
     }
-    GLFramebuffer::popFramebuffer();
 
     const qreal blendFactor = it->m_timeLine.value();
     const RectF screenRect = screen->geometry();

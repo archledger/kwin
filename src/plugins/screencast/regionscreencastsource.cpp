@@ -34,7 +34,7 @@ RegionScreenCastSource::RegionScreenCastSource(const Rect &region, qreal scale, 
     Q_ASSERT(m_scale > 0);
 
     connect(workspace(), &Workspace::outputRemoved, this, [this](LogicalOutput *output) {
-        if (output->geometryF().intersects(m_region)) {
+        if (output->geometryF().intersects(m_region) || workspace()->outputs().isEmpty()) {
             close();
         } else if (m_sceneView && m_sceneView->logicalOutput() == output) {
             // TODO once the layer doesn't depend on the output anymore, remove this
@@ -74,11 +74,16 @@ void RegionScreenCastSource::setRenderCursor(bool enable)
 
 void RegionScreenCastSource::setNextPresentationTimestamp(std::chrono::nanoseconds timestamp, uint32_t refreshRate)
 {
-    m_sceneView->setNextPresentationTimestamp(timestamp, refreshRate, nullptr);
+    if (m_sceneView) {
+        m_sceneView->setNextPresentationTimestamp(timestamp, refreshRate, nullptr);
+    }
 }
 
 ScreenCastSource::RenderResult RegionScreenCastSource::render(GLFramebuffer *target, const Region &bufferRepair)
 {
+    if (!m_sceneView || !m_layer) {
+        return {};
+    }
     m_sceneView->prePaint();
     const auto _ = qScopeGuard([this]() {
         m_sceneView->postPaint();
@@ -114,6 +119,9 @@ ScreenCastSource::RenderResult RegionScreenCastSource::render(QImage *target, co
     }
     texture->setContentTransform(OutputTransform::FlipY);
     GLFramebuffer buffer(texture.get());
+    if (!buffer.valid()) {
+        return {};
+    }
     const auto result = render(&buffer, Region::infinite());
     if (result.status == RenderResult::Status::Finished) {
         grabTexture(texture.get(), target);
@@ -160,15 +168,21 @@ void RegionScreenCastSource::resume()
     if (m_active) {
         return;
     }
+    const auto outputs = workspace()->outputs();
+    if (outputs.isEmpty()) {
+        close();
+        return;
+    }
+    LogicalOutput *output = outputs.front();
 
-    m_layer = std::make_unique<ScreencastLayer>(workspace()->outputs().front(), m_renderDevice->eglDisplay()->nonExternalOnlySupportedDrmFormats());
+    m_layer = std::make_unique<ScreencastLayer>(output, m_renderDevice->eglDisplay()->nonExternalOnlySupportedDrmFormats());
 
-    m_sceneView = std::make_unique<FilteredSceneView>(kwinApp()->scene(), workspace()->outputs().front(), m_layer.get(), m_renderDevice, m_pidToHide);
+    m_sceneView = std::make_unique<FilteredSceneView>(kwinApp()->scene(), output, m_layer.get(), m_renderDevice, m_pidToHide);
     m_sceneView->setViewport(m_region);
     m_sceneView->setScale(m_scale);
     m_sceneView->setRefreshRate(refreshRate());
 
-    m_cursorView = std::make_unique<ItemTreeView>(m_sceneView.get(), kwinApp()->scene()->cursorItem(), workspace()->outputs().front(), nullptr, nullptr);
+    m_cursorView = std::make_unique<ItemTreeView>(m_sceneView.get(), kwinApp()->scene()->cursorItem(), output, nullptr, nullptr);
     m_cursorView->setExclusive(!m_renderCursor);
 
     m_active = true;

@@ -53,7 +53,7 @@ DmaBufScreenCastBuffer *DmaBufScreenCastBuffer::create(RenderDevice *renderDevic
     }
 
     auto context = renderDevice->eglContext();
-    if (!context->makeCurrent()) {
+    if (!context || !context->makeCurrent()) {
         buffer->drop();
         return nullptr;
     }
@@ -86,6 +86,10 @@ DmaBufScreenCastBuffer *DmaBufScreenCastBuffer::create(RenderDevice *renderDevic
 
     std::unique_ptr<SyncTimeline> synctimeline;
     if (syncTimelineMeta) {
+        if (!renderDevice->drmDevice()) {
+            buffer->drop();
+            return nullptr;
+        }
         synctimeline = std::make_unique<SyncTimeline>(renderDevice->drmDevice()->fileDescriptor());
         const FileDescriptor &syncobjfd = synctimeline->fileDescriptor();
         if (!syncobjfd.isValid()) {
