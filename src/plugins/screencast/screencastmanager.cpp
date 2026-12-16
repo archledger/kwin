@@ -60,6 +60,10 @@ void ScreencastManager::streamWindow(ScreencastStreamV1Interface *waylandStream,
         waylandStream->sendFailed(i18n("Could not find window id %1", winid));
         return;
     }
+    if (window->excludeFromCapture()) {
+        waylandStream->sendFailed(i18n("Window is excluded from capture"));
+        return;
+    }
 
     auto stream = new ScreenCastStream(new WindowScreenCastSource(window), getPipewireConnection(), this);
     stream->setObjectName(window->desktopFileName());

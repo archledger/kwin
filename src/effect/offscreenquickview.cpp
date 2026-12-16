@@ -603,7 +603,9 @@ void OffscreenQuickView::setVisible(bool visible)
     } else {
         // deferred to not change GL context
         QTimer::singleShot(0, this, [this]() {
-            d->releaseResources();
+            if (!d->m_visible) {
+                d->releaseResources();
+            }
         });
     }
 }

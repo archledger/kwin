@@ -12,15 +12,43 @@
 #include "core/renderviewport.h"
 #include "effect/effect.h"
 #include "input.h"
+#include "opengl/eglcontext.h"
 #include "scene/itemrenderer.h"
 #include "scene/windowitem.h"
 #include "scene/workspacescene.h"
 #include "workspace.h"
 
+#include <QScopeGuard>
+
 #include <drm_fourcc.h>
 
 namespace KWin
 {
+
+namespace
+{
+
+WindowPaintData untransformedWindowPaintData(const WindowItem *windowItem)
+{
+    WindowPaintData data;
+    if (!windowItem) {
+        return data;
+    }
+    const QTransform transform = windowItem->transform();
+    if (!transform.isIdentity() && transform.type() <= QTransform::TxScale) {
+        bool invertible = false;
+        const QTransform inverted = transform.inverted(&invertible);
+        if (invertible) {
+            data.setXScale(inverted.m11());
+            data.setYScale(inverted.m22());
+            data.setXTranslation(inverted.dx());
+            data.setYTranslation(inverted.dy());
+        }
+    }
+    return data;
+}
+
+} // namespace
 
 WindowScreenCastSource::WindowScreenCastSource(Window *window)
     : ScreenCastSource()
@@ -51,10 +79,11 @@ void WindowScreenCastSource::add(Window *window)
         m_windows.removeOne(window);
         if (m_active) {
             unwatch(window);
-            Q_EMIT frame();
         }
         if (m_windows.empty()) {
             Q_EMIT closed();
+        } else if (m_active) {
+            Q_EMIT frame();
         }
     });
 
@@ -73,12 +102,14 @@ void WindowScreenCastSource::watch(Window *window)
 {
     window->refOffscreenRendering();
     connect(window, &Window::damaged, this, &WindowScreenCastSource::frame);
+    connect(window, &Window::excludeFromCaptureChanged, this, &WindowScreenCastSource::frame);
 }
 
 void WindowScreenCastSource::unwatch(Window *window)
 {
     window->unrefOffscreenRendering();
     disconnect(window, &Window::damaged, this, &WindowScreenCastSource::frame);
+    disconnect(window, &Window::excludeFromCaptureChanged, this, &WindowScreenCastSource::frame);
 }
 
 quint32 WindowScreenCastSource::drmFormat() const
@@ -88,11 +119,17 @@ quint32 WindowScreenCastSource::drmFormat() const
 
 QSize WindowScreenCastSource::textureSize() const
 {
+    if (m_windows.isEmpty()) {
+        return QSize();
+    }
     return (boundingRect().size() * m_windows[0]->targetScale()).toSize();
 }
 
 qreal WindowScreenCastSource::devicePixelRatio() const
 {
+    if (m_windows.isEmpty()) {
+        return 1.0;
+    }
     return m_windows[0]->targetScale();
 }
 
@@ -108,8 +145,14 @@ void WindowScreenCastSource::setNextPresentationTimestamp(std::chrono::nanosecon
 
 std::optional<ScreenCastSource::RenderResult> WindowScreenCastSource::render(GraphicsBuffer *buffer, const Region &bufferDamage)
 {
+    if (m_windows.isEmpty()) {
+        return std::nullopt;
+    }
     WorkspaceScene *scene = kwinApp()->scene();
     auto renderer = scene->renderer(m_renderDevice);
+    if (!renderer) {
+        return std::nullopt;
+    }
     const Rect damage(QPoint(), buffer->size());
 
     OutputLayerBeginFrameInfo beginInfo{
@@ -120,24 +163,45 @@ std::optional<ScreenCastSource::RenderResult> WindowScreenCastSource::render(Gra
     if (!renderInfo) {
         return std::nullopt;
     }
+    bool ended = false;
+    const auto endFrameOnFailure = qScopeGuard([renderer, &ended]() {
+        if (ended) {
+            return;
+        }
+        if (const auto context = renderer->context();
+            EglContext::currentContext() == context || (context && context->makeCurrent())) {
+            std::ignore = renderer->endFrame(Region{}, nullptr, nullptr);
+        }
+    });
     RenderViewport viewport(boundingRect(), devicePixelRatio(), renderInfo->renderTarget, QPoint());
 
     renderer->renderBackground(renderInfo->renderTarget, viewport, Region::infinite());
-    for (const auto &window : m_windows) {
-        if (!renderer->renderItem(renderInfo->renderTarget, viewport, window->windowItem(), Scene::PAINT_WINDOW_TRANSFORMED, Region::infinite(), WindowPaintData{}, {}, {})) {
-            return std::nullopt;
+    const bool rootExcluded = m_windows.front()->excludeFromCapture();
+    if (!rootExcluded) {
+        for (const auto &window : m_windows) {
+            if (window->excludeFromCapture() || !window->windowItem()) {
+                continue;
+            }
+            const WindowPaintData data = untransformedWindowPaintData(window->windowItem());
+            if (!renderer->renderItem(renderInfo->renderTarget, viewport, window->windowItem(), Scene::PAINT_WINDOW_TRANSFORMED, Region::infinite(), data, {}, {})) {
+                return std::nullopt;
+            }
+        }
+        if (m_renderCursor && scene->cursorItem()->isVisible()) {
+            if (!renderer->renderItem(renderInfo->renderTarget, viewport, scene->cursorItem(), 0, Region::infinite(), WindowPaintData{}, {}, {})) {
+                return std::nullopt;
+            }
         }
     }
-    if (m_renderCursor && scene->cursorItem()->isVisible()) {
-        if (!renderer->renderItem(renderInfo->renderTarget, viewport, scene->cursorItem(), 0, Region::infinite(), WindowPaintData{}, {}, {})) {
-            return std::nullopt;
-        }
-    }
+    ended = true;
     return RenderResult{damage, renderer->endFrame(damage, nullptr, nullptr)};
 }
 
 uint WindowScreenCastSource::refreshRate() const
 {
+    if (m_windows.isEmpty() || !m_windows[0]->output()) {
+        return 60'000;
+    }
     return m_windows[0]->output()->refreshRate();
 }
 

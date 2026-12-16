@@ -75,6 +75,9 @@ private Q_SLOTS:
     void testNotifierAfterActivation();
     void testBackendQueuesActivationOnMainThread();
     void testActivationDuringDeviceAnnouncement();
+    void testMotionDoesNotCoalesceAcrossDevices();
+    void testHotplugBeforeActivationEmitsEventsRead();
+    void testBackendSurvivesConnectionCreateFailure();
 
 private:
     libinput_device *addNativeDevice();
@@ -464,6 +467,65 @@ void TestLibinputConnection::testBackendQueuesActivationOnMainThread()
     QCoreApplication::sendPostedEvents(backend.get(), QEvent::MetaCall);
     QCOMPARE(added, 1);
     QCOMPARE(motions, 1);
+}
+
+void TestLibinputConnection::testMotionDoesNotCoalesceAcrossDevices()
+{
+    auto first = addNativeDevice();
+    auto second = addNativeDevice();
+    enqueueDeviceEvent(first, LIBINPUT_EVENT_DEVICE_ADDED);
+    enqueueDeviceEvent(second, LIBINPUT_EVENT_DEVICE_ADDED);
+    enqueueMotion(first, QPointF(3, 4), 10us);
+    enqueueMotion(second, QPointF(10, -5), 20us);
+    enqueueMotion(second, QPointF(1, 2), 30us);
+
+    m_connection->setup();
+    QCOMPARE(m_added.size(), 2);
+    QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+    QCOMPARE(m_motions.size(), 0);
+
+    m_connection->startProcessingEvents();
+    QCOMPARE(m_motions.size(), 2);
+    QCOMPARE(m_motions[0].device, m_added[0]);
+    QCOMPARE(m_motions[0].delta, QPointF(3, 4));
+    QCOMPARE(m_motions[0].time, 10us);
+    QCOMPARE(m_motions[1].device, m_added[1]);
+    QCOMPARE(m_motions[1].delta, QPointF(11, -3));
+    QCOMPARE(m_motions[1].time, 30us);
+}
+
+void TestLibinputConnection::testHotplugBeforeActivationEmitsEventsRead()
+{
+    auto first = addNativeDevice();
+    auto second = addNativeDevice();
+    enqueueDeviceEvent(first, LIBINPUT_EVENT_DEVICE_ADDED);
+    enqueueMotion(first, QPointF(1, 1), 10us);
+
+    m_connection->setup();
+    QCOMPARE(m_added.size(), 1);
+    QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+    QCOMPARE(m_eventsRead, 1);
+    QCOMPARE(m_motions.size(), 0);
+
+    // Queue is still non-empty while !m_inputReady; hotplugging another device must still wake eventsRead.
+    enqueueDeviceEvent(second, LIBINPUT_EVENT_DEVICE_ADDED);
+    QTRY_COMPARE(m_added.size(), 2);
+    QCOMPARE(m_added[1]->device(), second);
+    QCOMPARE(m_motions.size(), 0);
+}
+
+void TestLibinputConnection::testBackendSurvivesConnectionCreateFailure()
+{
+    auto context = std::make_unique<libinput>();
+    context->assignSeatRetVal = -1;
+    mockLibinputSetNextContext(std::move(context));
+
+    auto backend = std::make_unique<LibinputBackend>(&m_session);
+    backend->setConfig(m_config);
+    backend->initialize();
+    backend->updateScreens();
+    QCoreApplication::sendPostedEvents(backend.get(), QEvent::MetaCall);
+    backend.reset();
 }
 
 QTEST_GUILESS_MAIN(TestLibinputConnection)

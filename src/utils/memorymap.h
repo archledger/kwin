@@ -34,8 +34,8 @@ public:
     }
 
     MemoryMap(int size, int prot, int flags, int fd, off_t offset)
-        : m_data(mmap(nullptr, size, prot, flags, fd, offset))
-        , m_size(size)
+        : m_data(size > 0 ? mmap(nullptr, size, prot, flags, fd, offset) : MAP_FAILED)
+        , m_size(m_data != MAP_FAILED ? size : 0)
     {
     }
 
@@ -54,6 +54,9 @@ public:
 
     MemoryMap &operator=(MemoryMap &&other)
     {
+        if (this == &other) {
+            return *this;
+        }
         if (m_data != MAP_FAILED) {
             asyncMunmap(m_data, m_size);
         }

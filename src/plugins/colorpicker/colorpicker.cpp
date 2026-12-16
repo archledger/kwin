@@ -90,15 +90,23 @@ QColor ColorPickerEffect::pick()
             QDBusConnection::sessionBus().send(m_replyMessage.createErrorReply(QStringLiteral("org.kde.kwin.ColorPicker.Error.Cancelled"), "Color picking got cancelled"));
             setPicking(false);
         } else {
-            const auto turnOffPicking = qScopeGuard([this] {
+            bool replied = false;
+            const auto turnOffPicking = qScopeGuard([this, &replied] {
+                if (!replied) {
+                    QDBusConnection::sessionBus().send(m_replyMessage.createErrorReply(QDBusError::Failed, QStringLiteral("Color picking failed")));
+                }
                 setPicking(false);
             });
 
             const auto device = Compositor::self()->primaryDevice();
+            const auto backend = Compositor::self()->backend();
+            if (!device || !backend) {
+                return;
+            }
             const GraphicsBufferOptions options{
                 .size = QSize(1, 1),
                 .format = DRM_FORMAT_ARGB8888,
-                .modifiers = Compositor::self()->backend()->supportedFormats()[DRM_FORMAT_ARGB8888],
+                .modifiers = backend->supportedFormats()[DRM_FORMAT_ARGB8888],
                 .software = false,
                 .scanout = false,
                 .render = true,
@@ -126,7 +134,7 @@ QColor ColorPickerEffect::pick()
                 return;
             }
             ColorPickerSceneView sceneView(kwinApp()->scene(), screen, &layer, device);
-            auto cursorView = std::make_unique<ItemTreeView>(&sceneView, kwinApp()->scene()->cursorItem(), workspace()->outputs().front(),
+            auto cursorView = std::make_unique<ItemTreeView>(&sceneView, kwinApp()->scene()->cursorItem(), screen,
                                                              nullptr, nullptr, nullptr);
             cursorView->setExclusive(true);
             sceneView.setViewport(RectF(p, QSizeF(1, 1)));
@@ -141,6 +149,7 @@ QColor ColorPickerEffect::pick()
             if (!device->download(slot->buffer(), std::move(sync), snapshot)) {
                 return;
             }
+            replied = true;
             QDBusConnection::sessionBus().send(m_replyMessage.createReply(snapshot.pixelColor(0, 0)));
         }
     });

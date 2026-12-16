@@ -31,9 +31,43 @@
 #include <QRunnable>
 #include <QSGImageNode>
 #include <QSGTextureProvider>
+#include <QScopeGuard>
 
 namespace KWin
 {
+
+namespace
+{
+
+RectF untransformedVisibleGeometry(const Window *window)
+{
+    if (const WindowItem *item = window->windowItem()) {
+        return item->boundingRect().translated(item->position());
+    }
+    return window->visibleGeometry();
+}
+
+WindowPaintData untransformedWindowPaintData(const WindowItem *windowItem)
+{
+    WindowPaintData data;
+    if (!windowItem) {
+        return data;
+    }
+    const QTransform transform = windowItem->transform();
+    if (!transform.isIdentity() && transform.type() <= QTransform::TxScale) {
+        bool invertible = false;
+        const QTransform inverted = transform.inverted(&invertible);
+        if (invertible) {
+            data.setXScale(inverted.m11());
+            data.setYScale(inverted.m22());
+            data.setXTranslation(inverted.dx());
+            data.setYTranslation(inverted.dy());
+        }
+    }
+    return data;
+}
+
+} // namespace
 
 static bool useGlThumbnails()
 {
@@ -109,18 +143,30 @@ std::optional<WindowThumbnailSource::Frame> WindowThumbnailSource::acquire()
 
 void WindowThumbnailSource::update()
 {
-    if (!m_dirty || !m_handle) {
+    if (!m_dirty || !m_handle || !m_renderDevice) {
         return;
     }
     Q_ASSERT(m_view);
 
-    const RectF geometry = m_handle->visibleGeometry();
+    WindowItem *windowItem = m_handle->windowItem();
+    if (!windowItem) {
+        return;
+    }
+
+    const RectF geometry = untransformedVisibleGeometry(m_handle);
     const qreal devicePixelRatio = m_view->devicePixelRatio();
     const QSize textureSize = geometry.toAlignedRect().size() * devicePixelRatio;
+    if (textureSize.isEmpty()) {
+        return;
+    }
 
     if (!m_swapchain || m_swapchain->size() != textureSize) {
+        RenderBackend *backend = Compositor::self()->backend();
+        if (!backend) {
+            return;
+        }
         const auto openglMods = m_renderDevice->eglDisplay()->nonExternalOnlySupportedDrmFormats().value(DRM_FORMAT_ARGB8888);
-        const auto renderMods = Compositor::self()->backend()->supportedFormats().value(DRM_FORMAT_ARGB8888);
+        const auto renderMods = backend->supportedFormats().value(DRM_FORMAT_ARGB8888);
         const GraphicsBufferOptions options{
             .size = textureSize,
             .format = DRM_FORMAT_ARGB8888,
@@ -130,31 +176,49 @@ void WindowThumbnailSource::update()
             .render = true,
         };
         m_swapchain = Swapchain::create(m_renderDevice->allocator(), options);
+        if (!m_swapchain) {
+            return;
+        }
     }
 
     auto slot = m_swapchain->acquire();
     if (!slot) {
         return;
     }
-    m_slot = std::move(slot);
 
     const int mask = Scene::PAINT_WINDOW_TRANSFORMED;
     ItemRenderer *renderer = kwinApp()->scene()->renderer(m_renderDevice);
+    if (!renderer) {
+        return;
+    }
 
     OutputLayerBeginFrameInfo beginInfo{
-        .renderTarget = RenderTarget{m_slot->buffer(), OutputTransform::Normal},
+        .renderTarget = RenderTarget{slot->buffer(), OutputTransform::Normal},
         .repaint = Region::infinite(),
     };
     const auto newRenderInfo = renderer->beginFrame(beginInfo, nullptr, nullptr);
     if (!newRenderInfo) {
         return;
     }
+    bool ended = false;
+    const auto endFrameOnFailure = qScopeGuard([renderer, &ended]() {
+        if (ended) {
+            return;
+        }
+        if (const auto context = renderer->context();
+            EglContext::currentContext() == context || (context && context->makeCurrent())) {
+            std::ignore = renderer->endFrame(Region{}, nullptr, nullptr);
+        }
+    });
     RenderViewport offscreenViewport(geometry, devicePixelRatio, newRenderInfo->renderTarget, QPoint());
     renderer->renderBackground(newRenderInfo->renderTarget, offscreenViewport, newRenderInfo->renderTarget.transformedRect());
-    if (!renderer->renderItem(newRenderInfo->renderTarget, offscreenViewport, m_handle->windowItem(), mask, Region::infinite(), WindowPaintData{}, {}, {})) {
+    const WindowPaintData data = untransformedWindowPaintData(windowItem);
+    if (!renderer->renderItem(newRenderInfo->renderTarget, offscreenViewport, windowItem, mask, Region::infinite(), data, {}, {})) {
         return;
     }
+    ended = true;
     m_fence = renderer->endFrame(Region::infinite(), nullptr, nullptr);
+    m_slot = std::move(slot);
     m_dirty = false;
 
     Q_EMIT changed();
@@ -428,7 +492,7 @@ RectF WindowThumbnailItem::paintedRect() const
         return RectF();
     }
 
-    const RectF visibleGeometry = m_client->visibleGeometry();
+    const RectF visibleGeometry = untransformedVisibleGeometry(m_client);
     const RectF frameGeometry = m_client->frameGeometry();
     const QSizeF scaled = QSizeF(frameGeometry.size()).scaled(boundingRect().size(), Qt::KeepAspectRatio);
 

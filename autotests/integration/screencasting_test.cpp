@@ -82,6 +82,8 @@ private Q_SLOTS:
     void testWindowWithPopupDynamic();
     void testOutputCasting();
     void testVirtualOutputResize();
+    void testWindowExcludeFromCapture();
+    void testRegionStreamClosesWhenAllOutputsRemoved();
 
 private:
     std::optional<QImage> oneFrameAndClose(Test::ScreencastingStreamV1 *stream);
@@ -300,6 +302,66 @@ void ScreencastingTest::testVirtualOutputResize()
     // The stream that created the output can still resize it
     virtualPwStream.setRequestedSize(QSize(1200, 900));
     QTRY_COMPARE(output->pixelSize(), QSize(1200, 900));
+}
+
+void ScreencastingTest::testWindowExcludeFromCapture()
+{
+    QImage sourceImage(QSize(30, 10), QImage::Format_RGBA8888_Premultiplied);
+    sourceImage.fill(Qt::red);
+    Test::XdgToplevelWindow window;
+    QVERIFY(window.show(sourceImage));
+
+    // Excluded window must be refused when starting a direct window stream.
+    window.m_window->setExcludeFromCapture(true);
+    {
+        std::unique_ptr<Test::ScreencastingStreamV1> refusedStream(KWin::Test::screencasting()->createWindowStream(window.m_window->internalId().toString(), Test::ScreencastingV1::pointer_hidden));
+        QSignalSpy failedSpy(refusedStream.get(), &Test::ScreencastingStreamV1::failed);
+        QVERIFY(failedSpy.wait());
+    }
+
+    // Toggling excludeFromCapture mid-stream must clear streamed content to transparent.
+    window.m_window->setExcludeFromCapture(false);
+    std::unique_ptr<Test::ScreencastingStreamV1> stream(KWin::Test::screencasting()->createWindowStream(window.m_window->internalId().toString(), Test::ScreencastingV1::pointer_hidden));
+    PipeWireSourceStream pwStream;
+    QSignalSpy createdSpy(stream.get(), &Test::ScreencastingStreamV1::created);
+    QVERIFY(createdSpy.wait());
+    pwStream.createStream(createdSpy.first().first().value<quint64>(), 0);
+
+    auto fetchNextImageFrame = [&pwStream](QImage::Format format) {
+        QSignalSpy frameSpy(&pwStream, &PipeWireSourceStream::frameReceived);
+        if (!frameSpy.wait()) {
+            return QImage();
+        }
+        auto frame = frameSpy.first().first().value<PipeWireFrame>();
+        return frame.dataFrame ? frame.dataFrame->toImage().convertedTo(format) : QImage();
+    };
+
+    QCOMPAREIMG(fetchNextImageFrame(sourceImage.format()), sourceImage, QLatin1StringView("window_exclude_initial"));
+
+    window.m_window->setExcludeFromCapture(true);
+    QImage blankImage(sourceImage.size(), sourceImage.format());
+    blankImage.fill(Qt::transparent);
+    QCOMPAREIMG(fetchNextImageFrame(blankImage.format()), blankImage, QLatin1StringView("window_exclude_hidden"));
+    pwStream.stopStreaming();
+}
+
+void ScreencastingTest::testRegionStreamClosesWhenAllOutputsRemoved()
+{
+    const auto restoreOutputs = qScopeGuard([]() {
+        Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
+    });
+    Test::ScreencastingStreamV1 stream(nullptr);
+    stream.init(Test::screencasting()->stream_region(5000, 5000, 100, 100, wl_fixed_from_double(1.0), Test::ScreencastingV1::pointer_hidden));
+    QSignalSpy createdSpy(&stream, &Test::ScreencastingStreamV1::created);
+    QVERIFY(createdSpy.wait());
+
+    PipeWireSourceStream pwStream;
+    pwStream.createStream(createdSpy.first().first().value<quint64>(), 0);
+    QSignalSpy closedSpy(&stream, &Test::ScreencastingStreamV1::closed);
+
+    Test::setOutputConfig(QList<Rect>{});
+    QVERIFY(closedSpy.wait());
+    pwStream.stopStreaming();
 }
 
 }

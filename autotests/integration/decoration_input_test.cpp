@@ -20,6 +20,7 @@
 #include "decorations/decoratedwindow.h"
 #include "decorations/decorationbridge.h"
 #include "decorations/settings.h"
+#include "wayland/server_decoration.h"
 
 #include <KWayland/Client/compositor.h>
 #include <KWayland/Client/connection_thread.h>
@@ -64,6 +65,7 @@ private Q_SLOTS:
     void testModifierScrollOpacity();
     void testTouchEvents();
     void testTooltipDoesntEatKeyEvents();
+    void testNoPluginSurvivesReconfigure();
 
 private:
     std::tuple<Window *, std::unique_ptr<KWayland::Client::Surface>, std::unique_ptr<Test::XdgToplevel>, std::unique_ptr<Test::XdgToplevelDecorationV1>> showWindow();
@@ -763,6 +765,39 @@ void DecorationInputTest::testTooltipDoesntEatKeyEvents()
 
     window->decoratedWindow()->requestHideToolTip();
     Test::waitForWindowClosed(internal);
+}
+
+void DecorationInputTest::testNoPluginSurvivesReconfigure()
+{
+    KConfigGroup group = kwinApp()->config()->group(QStringLiteral("org.kde.kdecoration2"));
+    const bool hadNoPlugin = group.hasKey(QStringLiteral("NoPlugin"));
+    const bool oldNoPlugin = group.readEntry(QStringLiteral("NoPlugin"), false);
+    const auto restore = qScopeGuard([&]() {
+        if (hadNoPlugin) {
+            group.writeEntry(QStringLiteral("NoPlugin"), oldNoPlugin);
+        } else {
+            group.deleteEntry(QStringLiteral("NoPlugin"));
+        }
+        group.sync();
+        workspace()->decorationBridge()->reconfigure();
+    });
+
+    QVERIFY(Decoration::DecorationBridge::hasPlugin());
+    QVERIFY(!Decoration::DecorationBridge::supportedStyles().isEmpty());
+
+    group.writeEntry(QStringLiteral("NoPlugin"), true);
+    group.sync();
+    workspace()->decorationBridge()->reconfigure();
+
+    QVERIFY(!Decoration::DecorationBridge::hasPlugin());
+    QVERIFY(Decoration::DecorationBridge::supportedStyles().isEmpty());
+    QCOMPARE(waylandServer()->decorationManager()->defaultMode(), ServerSideDecorationManagerInterface::Mode::None);
+
+    // Subsequent reconfigure() while NoPlugin=true must not reload a plugin.
+    workspace()->decorationBridge()->reconfigure();
+    QVERIFY(!Decoration::DecorationBridge::hasPlugin());
+    QVERIFY(Decoration::DecorationBridge::supportedStyles().isEmpty());
+    QCOMPARE(waylandServer()->decorationManager()->defaultMode(), ServerSideDecorationManagerInterface::Mode::None);
 }
 
 }

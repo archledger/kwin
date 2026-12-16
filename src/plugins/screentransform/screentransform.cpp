@@ -82,13 +82,18 @@ void ScreenTransformEffect::addOutput(BackendOutput *output)
             return;
         }
 
-        const auto context = kwinApp()->scene()->renderer(view->renderDevice())->context();
+        const auto renderer = kwinApp()->scene()->renderer(view->renderDevice());
+        const auto context = renderer ? renderer->context() : nullptr;
         if (!context || !context->makeCurrent()) {
             m_states.erase(output);
             return;
         }
 
         const auto logicalOutput = workspace()->findOutput(output);
+        if (!logicalOutput) {
+            m_states.erase(output);
+            return;
+        }
 
         // Avoid including this effect while capturing previous screen state.
         m_capturing = true;
@@ -98,6 +103,12 @@ void ScreenTransformEffect::addOutput(BackendOutput *output)
 
         auto texture = GLTexture::allocate(GL_RGBA16F, output->pixelSize());
         if (!texture) {
+            m_states.erase(output);
+            return;
+        }
+
+        auto framebuffer = std::make_unique<GLFramebuffer>(texture.get());
+        if (!framebuffer->valid()) {
             m_states.erase(output);
             return;
         }
@@ -126,7 +137,7 @@ void ScreenTransformEffect::addOutput(BackendOutput *output)
         state.m_timeLine.setEasingCurve(QEasingCurve::InOutCubic);
         state.m_angle = transformAngle(changeSet->transform.value(), state.m_oldTransform);
         state.m_prev.texture = std::move(texture);
-        state.m_prev.framebuffer = std::make_unique<GLFramebuffer>(state.m_prev.texture.get());
+        state.m_prev.framebuffer = std::move(framebuffer);
 
         Scene *scene = effects->scene();
         SceneView delegate(scene, logicalOutput, output, nullptr, view->renderDevice(), nullptr);
@@ -249,16 +260,23 @@ bool ScreenTransformEffect::paintScreen(const RenderTarget &renderTarget, const 
             return false;
         }
         state.m_current.framebuffer = std::make_unique<GLFramebuffer>(state.m_current.texture.get());
+        if (!state.m_current.framebuffer->valid()) {
+            m_states.erase(m_currentView->backendOutput());
+            return false;
+        }
     }
 
     RenderTarget fboRenderTarget(state.m_current.framebuffer.get(), renderTarget.colorDescription());
     RenderViewport fboViewport(viewport.renderRect(), viewport.scale(), fboRenderTarget, QPoint());
 
     GLFramebuffer::pushFramebuffer(state.m_current.framebuffer.get());
-    if (!effects->paintScreen(fboRenderTarget, fboViewport, mask, deviceRegion, screen)) {
+    const bool painted = effects->paintScreen(fboRenderTarget, fboViewport, mask, deviceRegion, screen);
+    if (EglContext::currentContext()) {
+        GLFramebuffer::popFramebuffer();
+    }
+    if (!painted) {
         return false;
     }
-    GLFramebuffer::popFramebuffer();
 
     const qreal blendFactor = state.m_timeLine.value();
     const RectF screenRect = screen->geometry();

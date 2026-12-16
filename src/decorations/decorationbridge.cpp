@@ -128,6 +128,7 @@ void DecorationBridge::init()
     });
     m_noPlugin = readNoPlugin();
     if (m_noPlugin) {
+        m_supportedStyles.clear();
         waylandServer()->decorationManager()->setDefaultMode(ServerSideDecorationManagerInterface::Mode::None);
         return;
     }
@@ -213,11 +214,16 @@ void DecorationBridge::reconfigure()
             m_plugin = QString();
             m_factory.clear();
             m_settings.reset();
+            m_supportedStyles.clear();
+            waylandServer()->decorationManager()->setDefaultMode(ServerSideDecorationManagerInterface::Mode::None);
         } else {
             // decorations enabled now
             init();
         }
         recreateDecorations();
+        return;
+    }
+    if (m_noPlugin) {
         return;
     }
 
@@ -314,15 +320,19 @@ KDecoration3::Decoration *DecorationBridge::createDecoration(Window *window, KDe
     if (!m_theme.isEmpty()) {
         args.insert(QStringLiteral("theme"), m_theme);
     }
-    auto deco = m_factory->create<KDecoration3::Decoration>(window, QVariantList{args});
-    deco->setSettings(m_settings);
-    deco->create();
-    if (!deco->init()) {
-        qCWarning(KWIN_DECORATIONS) << "Failed to initialize decoration theme" << m_theme;
-        delete deco;
+    QPointer<KDecoration3::Decoration> deco = m_factory->create<KDecoration3::Decoration>(window, QVariantList{args});
+    if (!deco) {
+        qCWarning(KWIN_DECORATIONS) << "Failed to create decoration for theme" << m_theme;
         return nullptr;
     }
-    return deco;
+    deco->setSettings(m_settings);
+    deco->create();
+    if (!deco || !deco->init()) {
+        qCWarning(KWIN_DECORATIONS) << "Failed to initialize decoration theme" << m_theme;
+        delete deco.data();
+        return nullptr;
+    }
+    return deco.data();
 }
 
 static QString settingsProperty(const QVariant &variant)
@@ -352,13 +362,15 @@ QString DecorationBridge::supportInformation() const
         b.append(QStringLiteral("Plugin: %1\n").arg(m_plugin));
         b.append(QStringLiteral("Theme: %1\n").arg(m_theme));
         b.append(QStringLiteral("Plugin recommends border size: %1\n").arg(m_recommendedBorderSize.isNull() ? "No" : m_recommendedBorderSize));
-        const QMetaObject *metaOptions = m_settings->metaObject();
-        for (int i = 0; i < metaOptions->propertyCount(); ++i) {
-            const QMetaProperty property = metaOptions->property(i);
-            if (QLatin1StringView(property.name()) == QLatin1StringView("objectName")) {
-                continue;
+        if (m_settings) {
+            const QMetaObject *metaOptions = m_settings->metaObject();
+            for (int i = 0; i < metaOptions->propertyCount(); ++i) {
+                const QMetaProperty property = metaOptions->property(i);
+                if (QLatin1StringView(property.name()) == QLatin1StringView("objectName")) {
+                    continue;
+                }
+                b.append(QStringLiteral("%1: %2\n").arg(property.name(), settingsProperty(m_settings->property(property.name()))));
             }
-            b.append(QStringLiteral("%1: %2\n").arg(property.name(), settingsProperty(m_settings->property(property.name()))));
         }
     }
     return b;

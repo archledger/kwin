@@ -4,12 +4,19 @@
 */
 #include "kwin_wayland_test.h"
 
+#include "compositor.h"
+#include "core/renderdevice.h"
+#include "opengl/eglcontext.h"
+#include "opengl/gltexture.h"
+#include "scene/windowitem.h"
+#include "scene/workspacescene.h"
 #include "scripting/windowthumbnailitem.h"
 #include "wayland_server.h"
 #include "window.h"
 
 #include <KWayland/Client/surface.h>
 #include <QQuickWindow>
+#include <QScopeGuard>
 
 namespace KWin
 {
@@ -43,6 +50,8 @@ private Q_SLOTS:
     void testIndependentClients();
     void testViewDestroyedFirst();
     void testClientDestroyedFirst();
+    void testCaptureDuringLayoutTransition();
+    void testDestroyAfterContextFailure();
 
 private:
     std::unique_ptr<KWayland::Client::Surface> m_surface;
@@ -183,6 +192,53 @@ void WindowThumbnailSourceTest::testClientDestroyedFirst()
     m_surface.reset();
     QVERIFY(Test::waitForWindowClosed(m_window));
     QCOMPARE(destructionConnections(&view), baseline);
+}
+
+void WindowThumbnailSourceTest::testCaptureDuringLayoutTransition()
+{
+    QQuickWindow view;
+    auto source = WindowThumbnailSource::getOrCreate(&view, m_window);
+    QVERIFY(source);
+    QVERIFY(m_window->windowItem());
+
+    // Simulate a layout transition that scales and shifts the WindowItem off its committed pose.
+    m_window->windowItem()->setTransform(QTransform(0.5, 0, 0, 0.5, 500, 300));
+    const auto resetTransform = qScopeGuard([this]() {
+        if (m_window && m_window->windowItem()) {
+            m_window->windowItem()->setTransform(QTransform());
+        }
+    });
+
+    Q_EMIT kwinApp()->scene()->preFrameRender();
+    auto frame = source->acquire();
+    QVERIFY(frame.has_value());
+    QVERIFY(frame->buffer);
+
+    QImage captured(frame->buffer->size(), QImage::Format_ARGB32_Premultiplied);
+    QVERIFY(Compositor::self()->primaryDevice()->download(frame->buffer.get(), std::move(frame->fence), captured));
+    QCOMPARE(captured.size(), QSize(100, 50));
+    QCOMPARE(captured.pixelColor(captured.rect().center()), QColor(Qt::blue));
+}
+
+void WindowThumbnailSourceTest::testDestroyAfterContextFailure()
+{
+    QQuickWindow view;
+    // Constructing with a null render device must not crash.
+    {
+        WindowThumbnailSource nullDeviceSource(nullptr, &view, m_window);
+        Q_EMIT kwinApp()->scene()->preFrameRender();
+        auto frame = nullDeviceSource.acquire();
+        QVERIFY(!frame.has_value());
+    }
+
+    // Destroying a live source after its context fails must not crash.
+    auto source = WindowThumbnailSource::getOrCreate(&view, m_window);
+    QVERIFY(source);
+    Q_EMIT kwinApp()->scene()->preFrameRender();
+    const auto context = Compositor::self()->primaryDevice()->eglContext();
+    QVERIFY(context);
+    context->setFailed();
+    source.reset();
 }
 
 } // namespace KWin

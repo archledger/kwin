@@ -678,7 +678,10 @@ void ScreenCastStream::record(std::chrono::nanoseconds timestamp, Contents conte
             }
         }
         if (!result) {
+            spa_data->chunk->flags = SPA_CHUNK_FLAG_CORRUPTED;
+            corruptHeader(spa_buffer);
             pw_stream_return_buffer(m_pwStream, pwBuffer);
+            qCWarning(KWIN_SCREENCAST) << objectName() << "Failed to render frame, closing stream";
             close();
             return;
         }
@@ -950,7 +953,8 @@ std::optional<ScreenCastDmaBufTextureParams> ScreenCastStream::testCreateDmaBuf(
     // Also test if we can actually create the framebuffer,
     // since this may fail on some drivers with some modifiers
     // (namely Nvidia with the implicit modifier)
-    if (!kwinApp()->scene()->renderer(m_source->renderDevice())->testRenderTargetImport(buffer)) {
+    const auto renderer = kwinApp()->scene()->renderer(m_source->renderDevice());
+    if (!renderer || !renderer->testRenderTargetImport(buffer)) {
         return std::nullopt;
     }
 

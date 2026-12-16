@@ -301,8 +301,18 @@ static std::optional<bool> findOverlayCandidates(SceneView *view, Item *item, ss
     if (opaque.contains(view->deviceRect())) {
         return true;
     }
-    if (!item || !item->isVisible() || item->opacity() == 0.0 || item->boundingRect().isEmpty()
-        || !view->viewport().intersects(item->mapToView(item->boundingRect(), view))) {
+    if (!item || !item->isVisible() || item->opacity() == 0.0 || item->boundingRect().isEmpty()) {
+        return std::nullopt;
+    }
+    if (!item->transform().isIdentity()) {
+        const Rect deviceBounds = item->paintedDeviceArea(view, item->boundingRect());
+        if (!deviceBounds.isEmpty()) {
+            effected += deviceBounds;
+            needsCompositedScene = true;
+        }
+        return std::nullopt;
+    }
+    if (!view->viewport().intersects(item->mapToView(item->boundingRect(), view))) {
         return std::nullopt;
     }
     if (item->hasEffects()) {
@@ -600,7 +610,7 @@ static void accumulateRepaints(Item *item, SceneView *view, Region *windowRepain
         *accumulatedRepaints |= repaints;
     }
     if (auto background = qobject_cast<BackgroundEffectItem *>(item)) {
-        const Rect viewRect = view->mapToDeviceCoordinates(item->mapToView(item->rect(), view)).rounded() & view->deviceRect();
+        const Rect viewRect = item->paintedDeviceArea(view, item->rect()) & view->deviceRect();
         if (accumulatedRepaints->intersects(viewRect)) {
             *windowRepaints |= viewRect;
             *accumulatedRepaints |= viewRect;
@@ -622,6 +632,9 @@ void WorkspaceScene::preparePaintGenericScreen()
 
         WindowPrePaintData data;
         data.mask = m_paintContext.mask;
+        if (!windowItem->transform().isIdentity()) {
+            data.mask |= PAINT_WINDOW_TRANSFORMED;
+        }
 
         effects->prePaintWindow(painted_delegate, windowItem->effectWindow(), data);
         m_paintContext.phase2Data.append(Phase2Data{
@@ -661,11 +674,14 @@ void WorkspaceScene::preparePaintSimpleScreen()
         Window *window = windowItem->window();
         WindowPrePaintData data;
         data.mask = m_paintContext.mask;
+        if (!windowItem->transform().isIdentity()) {
+            data.mask |= PAINT_WINDOW_TRANSFORMED;
+        }
 
         effects->prePaintWindow(painted_delegate, windowItem->effectWindow(), data);
 
         Region opaque;
-        if (window->opacity() == 1.0 && !(data.mask & PAINT_WINDOW_TRANSLUCENT)) {
+        if (window->opacity() == 1.0 && !(data.mask & (PAINT_WINDOW_TRANSLUCENT | PAINT_WINDOW_TRANSFORMED))) {
             addOpaqueRegionRecursive(painted_delegate, windowItem, std::nullopt, opaque);
         }
         m_paintContext.phase2Data.append(Phase2Data{
@@ -740,6 +756,10 @@ RenderView::PaintResult WorkspaceScene::paint(const OutputLayerBeginFrameInfo &i
     const Region deviceDamage = collectDamage(renderInfo->repaint);
     const Region repaint = (renderInfo->repaint | deviceDamage) & renderInfo->renderTarget.transformedRect();
     if (!effects->paintScreen(renderInfo->renderTarget, viewport, m_paintContext.mask, repaint, painted_screen)) {
+        if (const auto context = renderer->context();
+            EglContext::currentContext() == context || (context && context->makeCurrent())) {
+            std::ignore = renderer->endFrame(Region{}, painted_delegate, frame);
+        }
         return RenderView::PaintResult{};
     }
 

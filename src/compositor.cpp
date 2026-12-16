@@ -83,7 +83,15 @@ Compositor::Compositor(QObject *workspace)
 
     FTraceLogger::create();
 
+    connect(GpuManager::self(), &GpuManager::renderDeviceAdded, this, [this](RenderDevice *device) {
+        if (m_state != State::On && m_state != State::Starting) {
+            return;
+        }
+        connect(device, &RenderDevice::resetDetected, this, &Compositor::gpuResetDetected, Qt::UniqueConnection);
+        kwinApp()->scene()->attachRenderer(device, std::make_unique<ItemRendererOpenGL>(device));
+    });
     connect(GpuManager::self(), &GpuManager::renderDeviceRemoved, this, [this](RenderDevice *device) {
+        disconnect(device, &RenderDevice::resetDetected, this, &Compositor::gpuResetDetected);
         if (m_primaryDevice != device) {
             kwinApp()->scene()->detachRenderer(device);
             return;
@@ -125,9 +133,14 @@ BackendOutput *Compositor::findOutput(RenderLoop *loop) const
 
 void Compositor::reinitialize()
 {
+    RenderDevice *const previousPrimary = m_primaryDevice;
     // Restart compositing
     stop();
     start();
+    if (previousPrimary && m_primaryDevice && m_primaryDevice != previousPrimary) {
+        qCWarning(KWIN_CORE, "Switched primary GPU to %s", qPrintable(m_primaryDevice->path()));
+        Q_EMIT primaryGpuChanged();
+    }
 }
 
 void Compositor::handleFrameRequested(RenderLoop *renderLoop)
@@ -276,12 +289,16 @@ bool Compositor::attemptOpenGLCompositing()
     }
     std::unique_ptr<EglBackend> backend = std::make_unique<EglBackend>(device);
     if (!backend->init()) {
-        if (!m_primaryDevice) {
-            device = GpuManager::self()->softwareDevice();
+        RenderDevice *softwareDevice = GpuManager::self()->softwareDevice();
+        if (softwareDevice && softwareDevice != device) {
+            // NOTE it's important to tear down the backend before creating another one!
+            backend.reset();
+            device = softwareDevice;
             backend = std::make_unique<EglBackend>(device);
             if (backend->init()) {
                 qCWarning(KWIN_CORE, "Falling back to a software device!");
             } else {
+                qCWarning(KWIN_CORE, "Initializing OpenGL renderer failed!");
                 return false;
             }
         } else {
@@ -289,7 +306,6 @@ bool Compositor::attemptOpenGLCompositing()
             return false;
         }
     }
-    m_primaryDevice = device;
 
     KCrash::setGPUData(collectCrashInformation(backend.get()));
 
@@ -298,6 +314,7 @@ bool Compositor::attemptOpenGLCompositing()
         qCDebug(KWIN_CORE) << "OpenGL 2.0 is not supported";
         return false;
     }
+    m_primaryDevice = device;
     m_backend = std::move(backend);
     qCDebug(KWIN_CORE) << "OpenGL compositing has been successfully initialized";
 
@@ -336,7 +353,7 @@ void Compositor::start()
     const auto &devices = GpuManager::self()->renderDevices();
     for (const auto &device : devices) {
         kwinApp()->scene()->attachRenderer(device.get(), std::make_unique<ItemRendererOpenGL>(device.get()));
-        connect(device.get(), &RenderDevice::resetDetected, this, &Compositor::gpuResetDetected);
+        connect(device.get(), &RenderDevice::resetDetected, this, &Compositor::gpuResetDetected, Qt::UniqueConnection);
     }
 
     handleOutputsChanged();
