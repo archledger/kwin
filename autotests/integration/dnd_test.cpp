@@ -9,10 +9,12 @@
 #include "core/output.h"
 #include "pointer_input.h"
 #include "utils/pipe.h"
+#include "wayland/seat.h"
 #include "wayland_server.h"
 #include "window.h"
 #include "workspace.h"
 
+#include <KWayland/Client/connection_thread.h>
 #include <KWayland/Client/datadevice.h>
 #include <KWayland/Client/dataoffer.h>
 #include <KWayland/Client/datasource.h>
@@ -80,6 +82,10 @@ private Q_SLOTS:
     void invalidSerialForPointerDrag();
     void cancelPointerDrag();
     void destroyPointerDragSource();
+    void destroyTargetDataDeviceDuringDrag();
+    void destroyOriginDataDeviceDuringDrag();
+    void destroyTargetSurfaceDuringDrag_data();
+    void destroyTargetSurfaceDuringDrag();
     void noAcceptedMimeTypePointerDrag();
     void noSelectedActionPointerDrag();
     void secondPointerDrag();
@@ -724,6 +730,243 @@ void DndTest::destroyPointerDragSource()
     QCOMPARE(dataDeviceDroppedSpy.count(), 0);
 
     Test::pointerButtonReleased(BTN_LEFT, timestamp++);
+}
+
+void DndTest::destroyTargetDataDeviceDuringDrag()
+{
+    // Verify that releasing the hovered target client's wl_data_device mid-drag does not
+    // leave a dangling AbstractDropHandler pointer in SeatInterface.
+
+    QVERIFY(Test::waitForWaylandPointer());
+
+    auto sourcePointer = Test::waylandSeat()->createPointer(Test::waylandSeat());
+    auto sourceDataDevice = Test::waylandDataDeviceManager()->getDataDevice(Test::waylandSeat(), Test::waylandSeat());
+    auto dataSource = Test::waylandDataDeviceManager()->createDataSource(Test::waylandSeat());
+    dataSource->offer(QStringLiteral("text/plain"));
+    dataSource->setDragAndDropActions(KWayland::Client::DataDeviceManager::DnDAction::Copy | KWayland::Client::DataDeviceManager::DnDAction::Move);
+
+    QSignalSpy pointerButtonSpy(sourcePointer, &KWayland::Client::Pointer::buttonStateChanged);
+    QSignalSpy sourceDragEnteredSpy(sourceDataDevice, &KWayland::Client::DataDevice::dragEntered);
+    QSignalSpy dataSourceCancelledSpy(dataSource, &KWayland::Client::DataSource::cancelled);
+    QSignalSpy dataSourceDropPerformedSpy(dataSource, &KWayland::Client::DataSource::dragAndDropPerformed);
+    QSignalSpy dataSourceActionSpy(dataSource, &KWayland::Client::DataSource::selectedDragAndDropActionChanged);
+
+    auto targetConnection = Test::Connection::setup(Test::AdditionalWaylandInterface::Seat | Test::AdditionalWaylandInterface::DataDeviceManager);
+    QVERIFY(targetConnection);
+    std::unique_ptr<KWayland::Client::DataDevice> targetDataDevice(targetConnection->dataDeviceManager->getDataDevice(targetConnection->seat));
+    QSignalSpy targetDragEnteredSpy(targetDataDevice.get(), &KWayland::Client::DataDevice::dragEntered);
+
+    auto sourceSurface = Test::createSurface();
+    auto sourceShellSurface = Test::createXdgToplevelSurface(sourceSurface.get());
+    auto targetSurface = Test::createSurface(targetConnection->compositor);
+    auto targetShellSurface = Test::createXdgToplevelSurface(targetConnection->xdgShell, targetSurface.get());
+
+    auto sourceWindow = Test::renderAndWaitForShown(sourceSurface.get(), QSize(100, 100), Qt::red);
+    QVERIFY(sourceWindow);
+    sourceWindow->move(QPointF(0, 0));
+
+    QImage targetImage(QSize(100, 100), QImage::Format_ARGB32_Premultiplied);
+    targetImage.fill(Qt::blue);
+    auto targetWindow = Test::renderAndWaitForShown(targetConnection->shm, targetSurface.get(), targetImage);
+    QVERIFY(targetWindow);
+    targetWindow->move(QPointF(100, 0));
+
+    quint32 timestamp = 0;
+    Test::pointerMotion(QPointF(50, 50), timestamp++);
+    Test::pointerButtonPressed(BTN_LEFT, timestamp++);
+    QVERIFY(pointerButtonSpy.wait());
+
+    sourceDataDevice->startDrag(pointerButtonSpy.last().at(0).value<quint32>(), dataSource, sourceSurface.get());
+    QVERIFY(sourceDragEnteredSpy.wait());
+
+    // Enter target window and accept the offer before destroying target wl_data_device.
+    Test::pointerMotion(QPointF(140, 50), timestamp++);
+    QVERIFY(targetDragEnteredSpy.wait());
+    auto targetOffer = targetDataDevice->takeDragOffer();
+    QVERIFY(targetOffer);
+    targetOffer->accept(QStringLiteral("text/plain"), targetDragEnteredSpy.last().at(0).value<quint32>());
+    targetOffer->setDragAndDropActions(KWayland::Client::DataDeviceManager::DnDAction::Copy, KWayland::Client::DataDeviceManager::DnDAction::Copy);
+    QVERIFY(dataSourceActionSpy.wait());
+    QCOMPARE(dataSource->selectedDragAndDropAction(), KWayland::Client::DataDeviceManager::DnDAction::Copy);
+
+    // Destroy the target client's wl_data_device while drag is active over it.
+    targetOffer.reset();
+    targetDataDevice->release();
+    targetDataDevice.reset();
+    QVERIFY(targetConnection->sync());
+
+    // Drag motion over the same surface and drop must not dereference the destroyed target.
+    QSignalSpy seatDragDroppedSpy(waylandServer()->seat(), &SeatInterface::dragDropped);
+    Test::pointerMotion(QPointF(160, 50), timestamp++);
+    Test::pointerMotion(QPointF(170, 50), timestamp++);
+    Test::pointerButtonReleased(BTN_LEFT, timestamp++);
+
+    QVERIFY(dataSourceCancelledSpy.wait());
+    QCOMPARE(dataSourceDropPerformedSpy.count(), 1);
+    QCOMPARE(seatDragDroppedSpy.count(), 0);
+}
+
+void DndTest::destroyOriginDataDeviceDuringDrag()
+{
+    // Verify that destroying the origin client's wl_data_device immediately after startDrag,
+    // retargeting to another client, and disconnecting that target client mid-drag does not UAF.
+
+    QVERIFY(Test::waitForWaylandPointer());
+
+    auto sourcePointer = Test::waylandSeat()->createPointer(Test::waylandSeat());
+    std::unique_ptr<KWayland::Client::DataDevice> sourceDataDevice(Test::waylandDataDeviceManager()->getDataDevice(Test::waylandSeat()));
+    auto dataSource = Test::waylandDataDeviceManager()->createDataSource(Test::waylandSeat());
+    dataSource->offer(QStringLiteral("text/plain"));
+    dataSource->setDragAndDropActions(KWayland::Client::DataDeviceManager::DnDAction::Copy | KWayland::Client::DataDeviceManager::DnDAction::Move);
+
+    QSignalSpy pointerButtonSpy(sourcePointer, &KWayland::Client::Pointer::buttonStateChanged);
+    QSignalSpy sourceDragEnteredSpy(sourceDataDevice.get(), &KWayland::Client::DataDevice::dragEntered);
+    QSignalSpy dataSourceCancelledSpy(dataSource, &KWayland::Client::DataSource::cancelled);
+
+    auto targetConnection = Test::Connection::setup(Test::AdditionalWaylandInterface::Seat | Test::AdditionalWaylandInterface::DataDeviceManager);
+    QVERIFY(targetConnection);
+    std::unique_ptr<KWayland::Client::DataDevice> targetDataDevice(targetConnection->dataDeviceManager->getDataDevice(targetConnection->seat));
+    QSignalSpy targetDragEnteredSpy(targetDataDevice.get(), &KWayland::Client::DataDevice::dragEntered);
+
+    auto sourceSurface = Test::createSurface();
+    auto sourceShellSurface = Test::createXdgToplevelSurface(sourceSurface.get());
+    auto targetSurface = Test::createSurface(targetConnection->compositor);
+    auto targetShellSurface = Test::createXdgToplevelSurface(targetConnection->xdgShell, targetSurface.get());
+
+    auto sourceWindow = Test::renderAndWaitForShown(sourceSurface.get(), QSize(100, 100), Qt::red);
+    QVERIFY(sourceWindow);
+    sourceWindow->move(QPointF(0, 0));
+
+    QImage targetImage(QSize(100, 100), QImage::Format_ARGB32_Premultiplied);
+    targetImage.fill(Qt::blue);
+    auto targetWindow = Test::renderAndWaitForShown(targetConnection->shm, targetSurface.get(), targetImage);
+    QVERIFY(targetWindow);
+    targetWindow->move(QPointF(100, 0));
+
+    quint32 timestamp = 0;
+    Test::pointerMotion(QPointF(50, 50), timestamp++);
+    Test::pointerButtonPressed(BTN_LEFT, timestamp++);
+    QVERIFY(pointerButtonSpy.wait());
+
+    sourceDataDevice->startDrag(pointerButtonSpy.last().at(0).value<quint32>(), dataSource, sourceSurface.get());
+    QVERIFY(sourceDragEnteredSpy.wait());
+
+    // Destroy the origin client's wl_data_device while keeping the data source alive.
+    sourceDataDevice->release();
+    sourceDataDevice.reset();
+    QVERIFY(Test::waylandSync());
+
+    // Motion over origin surface, then retarget onto the second client.
+    Test::pointerMotion(QPointF(60, 50), timestamp++);
+    Test::pointerMotion(QPointF(140, 50), timestamp++);
+    QVERIFY(targetDragEnteredSpy.wait());
+
+    // Disconnect the target client completely mid-drag.
+    targetShellSurface.reset();
+    targetSurface.reset();
+    targetDataDevice.reset();
+    targetConnection.reset();
+    QVERIFY(Test::waitForWindowClosed(targetWindow));
+
+    // Motion and Escape cancel must complete cleanly without UAF.
+    Test::pointerMotion(QPointF(160, 50), timestamp++);
+    Test::keyboardKeyPressed(KEY_ESC, timestamp++);
+    Test::keyboardKeyReleased(KEY_ESC, timestamp++);
+    QVERIFY(dataSourceCancelledSpy.wait());
+
+    Test::pointerButtonReleased(BTN_LEFT, timestamp++);
+}
+
+void DndTest::destroyTargetSurfaceDuringDrag_data()
+{
+    QTest::addColumn<bool>("moveBeforeDrop");
+
+    QTest::addRow("drop immediately") << false;
+    QTest::addRow("move to empty space before drop") << true;
+}
+
+void DndTest::destroyTargetSurfaceDuringDrag()
+{
+    // Verify that destroying the hovered target surface while the target client stays connected
+    // does not leave a stale target in SeatInterface that receives wl_data_device.drop after leave.
+
+    QVERIFY(Test::waitForWaylandPointer());
+    QFETCH(bool, moveBeforeDrop);
+
+    auto sourcePointer = Test::waylandSeat()->createPointer(Test::waylandSeat());
+    auto sourceDataDevice = Test::waylandDataDeviceManager()->getDataDevice(Test::waylandSeat(), Test::waylandSeat());
+    auto dataSource = Test::waylandDataDeviceManager()->createDataSource(Test::waylandSeat());
+    dataSource->offer(QStringLiteral("text/plain"));
+    dataSource->setDragAndDropActions(KWayland::Client::DataDeviceManager::DnDAction::Copy | KWayland::Client::DataDeviceManager::DnDAction::Move);
+
+    QSignalSpy pointerButtonSpy(sourcePointer, &KWayland::Client::Pointer::buttonStateChanged);
+    QSignalSpy sourceDragEnteredSpy(sourceDataDevice, &KWayland::Client::DataDevice::dragEntered);
+    QSignalSpy dataSourceCancelledSpy(dataSource, &KWayland::Client::DataSource::cancelled);
+    QSignalSpy dataSourceDropPerformedSpy(dataSource, &KWayland::Client::DataSource::dragAndDropPerformed);
+    QSignalSpy dataSourceActionSpy(dataSource, &KWayland::Client::DataSource::selectedDragAndDropActionChanged);
+
+    auto targetConnection = Test::Connection::setup(Test::AdditionalWaylandInterface::Seat | Test::AdditionalWaylandInterface::DataDeviceManager);
+    QVERIFY(targetConnection);
+    std::unique_ptr<KWayland::Client::DataDevice> targetDataDevice(targetConnection->dataDeviceManager->getDataDevice(targetConnection->seat));
+    QSignalSpy targetDragEnteredSpy(targetDataDevice.get(), &KWayland::Client::DataDevice::dragEntered);
+    QSignalSpy targetDragLeftSpy(targetDataDevice.get(), &KWayland::Client::DataDevice::dragLeft);
+    QSignalSpy targetDroppedSpy(targetDataDevice.get(), &KWayland::Client::DataDevice::dropped);
+
+    auto sourceSurface = Test::createSurface();
+    auto sourceShellSurface = Test::createXdgToplevelSurface(sourceSurface.get());
+    auto targetSurface = Test::createSurface(targetConnection->compositor);
+    auto targetShellSurface = Test::createXdgToplevelSurface(targetConnection->xdgShell, targetSurface.get());
+
+    auto sourceWindow = Test::renderAndWaitForShown(sourceSurface.get(), QSize(100, 100), Qt::red);
+    QVERIFY(sourceWindow);
+    sourceWindow->move(QPointF(0, 0));
+
+    QImage targetImage(QSize(100, 100), QImage::Format_ARGB32_Premultiplied);
+    targetImage.fill(Qt::blue);
+    auto targetWindow = Test::renderAndWaitForShown(targetConnection->shm, targetSurface.get(), targetImage);
+    QVERIFY(targetWindow);
+    targetWindow->move(QPointF(100, 0));
+
+    quint32 timestamp = 0;
+    Test::pointerMotion(QPointF(50, 50), timestamp++);
+    Test::pointerButtonPressed(BTN_LEFT, timestamp++);
+    QVERIFY(pointerButtonSpy.wait());
+
+    sourceDataDevice->startDrag(pointerButtonSpy.last().at(0).value<quint32>(), dataSource, sourceSurface.get());
+    QVERIFY(sourceDragEnteredSpy.wait());
+
+    // Enter target window and accept the offer.
+    Test::pointerMotion(QPointF(140, 50), timestamp++);
+    QVERIFY(targetDragEnteredSpy.wait());
+    auto targetOffer = targetDataDevice->takeDragOffer();
+    QVERIFY(targetOffer);
+    targetOffer->accept(QStringLiteral("text/plain"), targetDragEnteredSpy.last().at(0).value<quint32>());
+    targetOffer->setDragAndDropActions(KWayland::Client::DataDeviceManager::DnDAction::Move, KWayland::Client::DataDeviceManager::DnDAction::Move);
+    QVERIFY(dataSourceActionSpy.wait());
+    QCOMPARE(dataSource->selectedDragAndDropAction(), KWayland::Client::DataDeviceManager::DnDAction::Move);
+
+    // Destroy the hovered surface while keeping targetDataDevice alive.
+    targetShellSurface.reset();
+    targetSurface.reset();
+    targetConnection->connection->flush();
+    QVERIFY(Test::waitForWindowClosed(targetWindow));
+    if (targetDragLeftSpy.isEmpty()) {
+        QVERIFY(targetDragLeftSpy.wait());
+    }
+    QCOMPARE(targetDragLeftSpy.count(), 1);
+
+    if (moveBeforeDrop) {
+        Test::pointerMotion(QPointF(300, 50), timestamp++);
+    }
+
+    QSignalSpy seatDragDroppedSpy(waylandServer()->seat(), &SeatInterface::dragDropped);
+    Test::pointerButtonReleased(BTN_LEFT, timestamp++);
+
+    QVERIFY(dataSourceCancelledSpy.wait());
+    QCOMPARE(dataSourceDropPerformedSpy.count(), 1);
+    QCOMPARE(seatDragDroppedSpy.count(), 0);
+    QVERIFY(targetConnection->sync());
+    QCOMPARE(targetDroppedSpy.count(), 0);
 }
 
 void DndTest::noAcceptedMimeTypePointerDrag()

@@ -104,7 +104,13 @@ void Transaction::amend(SurfaceInterface *surface, std::function<void(SurfaceSta
 void Transaction::merge(Transaction *other)
 {
     for (auto &otherEntry : other->m_entries) {
+        if (!otherEntry.surface) {
+            continue;
+        }
         if (TransactionEntry *existing = entry(otherEntry.surface)) {
+            if (otherEntry.state->committed & SurfaceState::Field::Buffer) {
+                existing->buffer = std::move(otherEntry.buffer);
+            }
             otherEntry.state->mergeInto(existing->state.get());
         } else {
             m_entries.emplace_back(std::move(otherEntry));
