@@ -12922,7 +12922,7 @@ struct PublishedRestoreFixture
     // Decorated with the plugin's own borders instead of the title bar the fixture keeps.
     bool pluginBorders = false;
     quint64 generation = 0;
-    QList<QPair<QRectF, QRectF>> emissions;
+    QList<std::pair<QRectF, QRectF>> emissions;
     QList<RestoreStep> steps;
 };
 
@@ -14265,9 +14265,9 @@ struct ScriptWidthFixture
     QString token;
     int generation = 0;
     QRectF floating;
-    QList<QPair<QRectF, QRectF>> completions;
+    QList<std::pair<QRectF, QRectF>> completions;
     qsizetype admissionEventsBeforeCommit = 0;
-    QList<QPair<RectF, RectF>> admissionTransitions;
+    QList<std::pair<RectF, RectF>> admissionTransitions;
 };
 
 } // namespace
