@@ -32,7 +32,10 @@ namespace KWin
 QDebug operator<<(QDebug debug, const TileManager *tileManager)
 {
     if (tileManager) {
-        QList<Tile *> tiles({tileManager->rootTile(VirtualDesktopManager::self()->currentDesktop(tileManager->output()))});
+        QList<Tile *> tiles;
+        if (auto *root = tileManager->rootTile(VirtualDesktopManager::self()->currentDesktop(tileManager->output()))) {
+            tiles.append(root);
+        }
         QList<Tile *> tilePath;
         QString indent(QStringLiteral("|-"));
         debug << tileManager->metaObject()->className() << '(' << static_cast<const void *>(tileManager) << ')' << '\n';
@@ -117,8 +120,8 @@ TileManager::TileManager(LogicalOutput *parent)
 
 TileManager::~TileManager()
 {
-    prepareForRemoval();
     m_tearingDown = true;
+    prepareForRemoval();
 }
 
 bool TileManager::canRegisterTransientRoot(VirtualDesktop *desktop) const
@@ -239,7 +242,8 @@ LogicalOutput *TileManager::output() const
 
 Tile *TileManager::bestTileForPosition(qreal x, qreal y)
 {
-    return rootTile()->pick(QPointF(x, y));
+    RootTile *root = rootTile();
+    return root ? root->pick(QPointF(x, y)) : nullptr;
 }
 
 RootTile *TileManager::rootTile(VirtualDesktop *desktop) const
@@ -264,12 +268,14 @@ QuickRootTile *TileManager::quickRootTile(VirtualDesktop *desktop) const
 
 Tile *TileManager::quickTile(QuickTileMode mode) const
 {
-    return quickRootTile()->tileForMode(mode);
+    QuickRootTile *root = quickRootTile();
+    return root ? root->tileForMode(mode) : nullptr;
 }
 
 TileModel *TileManager::model() const
 {
-    return rootTile()->model();
+    RootTile *root = rootTile();
+    return root ? root->model() : nullptr;
 }
 
 Tile *TileManager::tileForWindow(Window *window, VirtualDesktop *desktop)

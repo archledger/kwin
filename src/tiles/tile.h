@@ -205,13 +205,15 @@ public:
     template<class T>
     T *createChildAt(const RectF &relativeGeometry, int position)
     {
-        if (isTransient()) {
+        if (isTransient() || !m_tiling) {
             return nullptr;
         }
-        T *t = new T(m_tiling, static_cast<T *>(this));
+        QPointer<T> t = new T(m_tiling, static_cast<T *>(this));
         t->setRelativeGeometry(relativeGeometry);
-        insertChild(position, t);
-        return t;
+        if (t) {
+            insertChild(position, t);
+        }
+        return t.data();
     }
 
 Q_SIGNALS:

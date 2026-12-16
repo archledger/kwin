@@ -34,6 +34,7 @@
 #include <QChildEvent>
 #include <QPointer>
 
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <type_traits>
@@ -242,6 +243,11 @@ private Q_SLOTS:
     void transientReleaseAfterClosedRegistration();
     void leafGeometry_data();
     void leafGeometry();
+    void tileSetterInputValidationAndTeardownFlag();
+    void tileManageNullManagerRefused();
+    void placementKeyEdgeCases();
+    void workspaceLayoutSettledSupersessionAndRollback();
+    void layoutTransitionRestoreAndStackGuards();
 
 private:
     void createSimpleLayout();
@@ -6035,6 +6041,486 @@ void TilesTest::leafGeometry()
     QCOMPARE(tile.absoluteGeometryFor(stored), tile.absoluteGeometry());
     QCOMPARE(tile.windowGeometryFor(stored), tile.windowGeometry());
     QCOMPARE(tile.relativeGeometry(), stored);
+}
+
+void TilesTest::tileSetterInputValidationAndTeardownFlag()
+{
+    createSimpleLayout();
+    auto *child = static_cast<CustomTile *>(m_rootTile->childTile(0));
+    QVERIFY(child);
+
+    // Non-finite geometry/minimumSize/padding/delta and negative padding must be ignored.
+    const RectF initialGeom = child->relativeGeometry();
+    const QSizeF initialMin = child->minimumSize();
+    const qreal initialPadding = child->padding();
+    const qreal nanVal = std::numeric_limits<qreal>::quiet_NaN();
+    const qreal infVal = std::numeric_limits<qreal>::infinity();
+
+    child->setRelativeGeometry(RectF(nanVal, 0, 0.5, 0.5));
+    QCOMPARE(child->relativeGeometry(), initialGeom);
+    child->setRelativeGeometry(RectF(0, 0, infVal, 0.5));
+    QCOMPARE(child->relativeGeometry(), initialGeom);
+
+    child->setMinimumSize(QSizeF(nanVal, 0.2));
+    QCOMPARE(child->minimumSize(), initialMin);
+    child->setMinimumSize(QSizeF(0.2, infVal));
+    QCOMPARE(child->minimumSize(), initialMin);
+
+    child->setPadding(nanVal);
+    QCOMPARE(child->padding(), initialPadding);
+    child->setPadding(infVal);
+    QCOMPARE(child->padding(), initialPadding);
+    child->setPadding(-10.0);
+    QCOMPARE(child->padding(), initialPadding);
+
+    child->resizeByPixels(nanVal, Qt::RightEdge);
+    QCOMPARE(child->relativeGeometry(), initialGeom);
+    child->resizeByPixels(infVal, Qt::RightEdge);
+    QCOMPARE(child->relativeGeometry(), initialGeom);
+
+    // ~TileManager() must set tearingDown() == true before prepareForRemoval() emits callbacks.
+    {
+        auto manager = std::make_unique<TileManager>(m_output);
+        TileManager *rawManager = manager.get();
+        auto *desktop = VirtualDesktopManager::self()->currentDesktop(m_output);
+        TransientTileController controller;
+        QCOMPARE(controller.createTree(rawManager, desktop, RectF(0, 0, 0.5, 1)), TransientTileController::Result::Accepted);
+        bool sawTreeChanged = false;
+        bool tearingDownAtSignal = false;
+        connect(&controller, &TransientTileController::treeChanged, &controller, [&]() {
+            sawTreeChanged = true;
+            tearingDownAtSignal = rawManager->tearingDown();
+        });
+        manager.reset();
+        QVERIFY(sawTreeChanged);
+        QVERIFY(tearingDownAtSignal);
+    }
+
+    // Reentrant tile/window destruction during setRelativeGeometry() and setPadding() must not UAF.
+    {
+        std::unique_ptr<KWayland::Client::Surface> s1(Test::createSurface());
+        std::unique_ptr<Test::XdgToplevel> t1(Test::createXdgToplevelSurface(s1.get()));
+        Window *w1 = Test::renderAndWaitForShown(s1.get(), QSize(300, 220), Qt::red);
+        QVERIFY(w1);
+        std::unique_ptr<KWayland::Client::Surface> s2(Test::createSurface());
+        std::unique_ptr<Test::XdgToplevel> t2(Test::createXdgToplevelSurface(s2.get()));
+        Window *w2 = Test::renderAndWaitForShown(s2.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(w2);
+
+        QPointer<Tile> leaf(child);
+        QVERIFY(leaf->manage(w1));
+        QVERIFY(leaf->manage(w2));
+        bool triggered = false;
+        const auto conn = connect(w1, &Window::requestedGeometryChanged, w1, [&]() {
+            if (triggered || !leaf) {
+                return;
+            }
+            triggered = true;
+            leaf->unmanage(w1);
+            leaf->unmanage(w2);
+            m_rootTile->destroyChild(leaf);
+        });
+        leaf->setPadding(initialPadding + 4.0);
+        disconnect(conn);
+        QVERIFY(triggered);
+        QVERIFY(!leaf);
+        t2.reset();
+        s2.reset();
+        QVERIFY(Test::waitForWindowClosed(w2));
+        t1.reset();
+        s1.reset();
+        QVERIFY(Test::waitForWindowClosed(w1));
+    }
+}
+
+void TilesTest::tileManageNullManagerRefused()
+{
+    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> toplevel(Test::createXdgToplevelSurface(surface.get()));
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+
+    // Tile::manage() must null-check m_tiling && m_tiling->output() before assignmentContext().
+    NativeTestTile orphan(nullptr);
+    orphan.m_desktop = VirtualDesktopManager::self()->currentDesktop(m_output);
+    QVERIFY(!orphan.manage(window));
+    QCOMPARE(orphan.absoluteGeometry(), RectF());
+    QCOMPARE(orphan.windowGeometry(), RectF());
+
+    // A standalone Tile that outlives its TileManager must clear m_tiling on manager destruction.
+    auto manager = std::make_unique<TileManager>(m_output);
+    auto standalone = std::make_unique<Tile>(manager.get());
+    QCOMPARE(standalone->manager(), manager.get());
+    manager.reset();
+    QCOMPARE(standalone->manager(), nullptr);
+    QVERIFY(!standalone->isActive());
+    QCOMPARE(standalone->absoluteGeometry(), RectF());
+    QVERIFY(!standalone->manage(window));
+    standalone.reset();
+
+    toplevel.reset();
+    surface.reset();
+    QVERIFY(Test::waitForWindowClosed(window));
+}
+
+void TilesTest::placementKeyEdgeCases()
+{
+    // placementKey(nullptr) returns empty string instead of crashing.
+    QCOMPARE(TransientTileController::placementKey(nullptr), QString());
+
+    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> toplevel(Test::createXdgToplevelSurface(surface.get()));
+    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(window);
+
+    // Preserve Placement.js appId() parity: case-sensitive .desktop stripping before lowercasing
+    // and resourceClass fallback only when desktopFileName is empty.
+    window->setDesktopFileName(QStringLiteral("/usr/share/applications/org.kde.App.desktop"));
+    QCOMPARE(TransientTileController::placementKey(window), QStringLiteral("org.kde.app"));
+
+    window->setDesktopFileName(QStringLiteral("/usr/share/applications/org.kde.App.DESKTOP"));
+    QCOMPARE(TransientTileController::placementKey(window), QStringLiteral("org.kde.app.desktop"));
+
+    window->setResourceClass(QString(), QStringLiteral("MyFallbackApp"));
+    window->setDesktopFileName(QStringLiteral(".desktop"));
+    QCOMPARE(TransientTileController::placementKey(window), QString());
+
+    window->setDesktopFileName(QStringLiteral("foo/"));
+    QCOMPARE(TransientTileController::placementKey(window), QString());
+
+    window->setDesktopFileName(QString());
+    QCOMPARE(TransientTileController::placementKey(window), QStringLiteral("myfallbackapp"));
+
+    toplevel.reset();
+    surface.reset();
+    QVERIFY(Test::waitForWindowClosed(window));
+}
+
+void TilesTest::workspaceLayoutSettledSupersessionAndRollback()
+{
+    using Result = TransientTileController::Result;
+    auto *writer = workspace()->placementWriter();
+    auto *controller = workspace()->transientTileController();
+    QVERIFY(writer && controller);
+
+    auto provider = std::make_unique<QObject>();
+    const QUuid token = writer->registerProvider(provider.get());
+    QVERIFY(!token.isNull());
+
+    std::unique_ptr<KWayland::Client::Surface> surfaceA(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> toplevelA(Test::createXdgToplevelSurface(surfaceA.get()));
+    toplevelA->set_app_id(QStringLiteral("org.example.layout.a"));
+    QSignalSpy configuredA(toplevelA->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy toplevelConfiguredA(toplevelA.get(), &Test::XdgToplevel::configureRequested);
+    Window *a = Test::renderAndWaitForShown(surfaceA.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(a);
+    if (!configuredA.isEmpty() || configuredA.wait(200)) {
+        toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+        Test::render(surfaceA.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+
+    std::unique_ptr<KWayland::Client::Surface> surfaceB(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> toplevelB(Test::createXdgToplevelSurface(surfaceB.get()));
+    toplevelB->set_app_id(QStringLiteral("org.example.layout.b"));
+    QSignalSpy configuredB(toplevelB->xdgSurface(), &Test::XdgSurface::configureRequested);
+    Window *b = Test::renderAndWaitForShown(surfaceB.get(), QSize(300, 220), Qt::red);
+    QVERIFY(b);
+    if (!configuredB.isEmpty() || configuredB.wait(200)) {
+        toplevelB->xdgSurface()->ack_configure(configuredB.last().at(0).toUInt());
+        Test::render(surfaceB.get(), QSize(300, 220), Qt::red);
+        QVERIFY(Test::waylandSync());
+    }
+
+    auto *output = m_output;
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+    a->move(QPointF(20, 40));
+    b->move(QPointF(360, 40));
+
+    // Synchronous workspaceLayoutSettled must run after applyWorkspaceLayout returns
+    // (m_mutating == false and revision already returned), allowing reentrant layout calls.
+    {
+        quint64 returnedRevision = 0;
+        quint64 settledRevision = 0;
+        bool sawReturnedRevision = false;
+        Result nestedResult = Result::Refused;
+        const auto conn = connect(controller, &TransientTileController::workspaceLayoutSettled, controller, [&](qulonglong rev) {
+            if (settledRevision != 0) {
+                return;
+            }
+            settledRevision = rev;
+            sawReturnedRevision = (returnedRevision == rev);
+            nestedResult = controller->applyWorkspaceLayout(output, desktop, {}, false, token);
+        });
+        const Result res = controller->applyWorkspaceLayout(
+            output, desktop,
+            {{a->internalId(), RectF(360, 40, 300, 220)}, {b->internalId(), RectF(20, 40, 300, 220)}},
+            false, token, &returnedRevision);
+        QCOMPARE(res, Result::Accepted);
+        QVERIFY(returnedRevision > 0);
+        QCOMPARE(controller->workspaceLayoutStatus(returnedRevision), 1);
+        QTRY_COMPARE(settledRevision, returnedRevision);
+        disconnect(conn);
+        QVERIFY(sawReturnedRevision);
+        QCOMPARE(nestedResult, Result::Accepted);
+    }
+
+    // Superseding a pending batch before client ACK and then committing an older repaint frame
+    // must transition status from 0 (Pending) to 3 (Superseded), not leave it stuck at 0.
+    {
+        quint64 rev = 0;
+        configuredA.clear();
+        QCOMPARE(controller->applyWorkspaceLayout(output, desktop, {{a->internalId(), RectF(20, 40, 460, 280)}}, false, token, &rev),
+                 Result::Accepted);
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 0);
+        QTRY_VERIFY(!configuredA.isEmpty());
+        a->move(QPointF(60, 80)); // Supersedes the pending layout generation before ACK.
+        Test::render(surfaceA.get(), QSize(300, 220), Qt::green); // Older-generation repaint frame.
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 3);
+    }
+
+    // Minimizing a pending window immediately cancels the batch (status -> 3).
+    {
+        quint64 rev = 0;
+        QCOMPARE(controller->applyWorkspaceLayout(output, desktop, {{b->internalId(), RectF(360, 40, 440, 280)}}, false, token, &rev),
+                 Result::Accepted);
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 0);
+        b->setMinimized(true);
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 3);
+        b->setMinimized(false);
+    }
+
+    // Retiring the provider cancels pending batches (status -> 3).
+    {
+        quint64 rev = 0;
+        QCOMPARE(controller->applyWorkspaceLayout(output, desktop, {{b->internalId(), RectF(360, 40, 460, 300)}}, false, token, &rev),
+                 Result::Accepted);
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 0);
+        provider.reset();
+        QCoreApplication::processEvents();
+        QCOMPARE(controller->workspaceLayoutStatus(rev), 3);
+    }
+
+    // Re-register a fresh provider for the post-restoration rollback test.
+    provider = std::make_unique<QObject>();
+    const QUuid token2 = writer->registerProvider(provider.get());
+    QVERIFY(!token2.isNull());
+
+    // After a transient admit + restore (leaving m_geometryRequestOrigin.kind == Restoration
+    // with !m_transientOwnership), rolling back a superseded workspace layout batch must restore
+    // w0's previous position (not force ContentOnly and drop rollback position).
+    {
+        // Settle A at a clean floating frame first.
+        QVERIFY(Test::waylandSync());
+        configuredA.clear();
+        toplevelConfiguredA.clear();
+        a->moveResize(RectF(80, 90, 300, 220));
+        QVERIFY(Test::waylandSync());
+        while (!configuredA.isEmpty()) {
+            const quint32 serial = configuredA.last().at(0).toUInt();
+            configuredA.clear();
+            toplevelConfiguredA.clear();
+            toplevelA->xdgSurface()->ack_configure(serial);
+            Test::render(surfaceA.get(), QSize(300, 220), Qt::blue);
+            QVERIFY(Test::waylandSync());
+        }
+        const RectF floatingA = a->frameGeometry();
+        QCOMPARE(floatingA, RectF(80, 90, 300, 220));
+
+        const QString keyA = TransientTileController::placementKey(a);
+        QVERIFY(writer->trackWindow(a->internalId(), keyA));
+        QCOMPARE(writer->record(token2, 1, {a->internalId(), QRectF(floatingA), 1, TransientPlacementWriter::Origin::Manual}),
+                 TransientPlacementWriter::Result::Accepted);
+        QCOMPARE(controller->createTree(m_tileManager, desktop, RectF(0, 0, 0.5, 1)), Result::Accepted);
+        const quint64 treeGen = controller->generation();
+        const auto snap = writer->snapshot();
+        configuredA.clear();
+        toplevelConfiguredA.clear();
+        QCOMPARE(controller->admit(treeGen, a, writer, token2, keyA, snap.providerRevision, snap.mapRevision), Result::Accepted);
+        QTRY_VERIFY(!configuredA.isEmpty());
+        toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+        Test::render(surfaceA.get(), toplevelConfiguredA.last().at(0).toSize(), Qt::blue);
+        QVERIFY(Test::waylandSync());
+
+        // Explicitly restore A so m_transientOwnership clears while m_geometryRequestOrigin.kind == Restoration.
+        configuredA.clear();
+        toplevelConfiguredA.clear();
+        workspace()->performWindowOperation(a, Options::UntileOrRestoreOp);
+        QTRY_VERIFY(!configuredA.isEmpty());
+        toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+        Test::render(surfaceA.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(Test::waylandSync());
+        QCOMPARE(controller->clearTree(treeGen), Result::Accepted);
+        QVERIFY(!a->hasTransientOwnershipRecord());
+        QCOMPARE(a->frameGeometry(), floatingA);
+
+        // Settle B at its current size so move-only triggers frameGeometryChanged synchronously.
+        QVERIFY(Test::waylandSync());
+        configuredB.clear();
+        b->moveResize(RectF(500, 90, 300, 220));
+        QVERIFY(Test::waylandSync());
+        while (!configuredB.isEmpty()) {
+            const quint32 serial = configuredB.last().at(0).toUInt();
+            configuredB.clear();
+            toplevelB->xdgSurface()->ack_configure(serial);
+            Test::render(surfaceB.get(), QSize(300, 220), Qt::red);
+            QVERIFY(Test::waylandSync());
+        }
+
+        // Dispatch [A -> resized cell at (10, 10, 420, 320), B -> moved cell at (520, 90, 300, 220)].
+        // Supersede B inside frameGeometryChanged so A is rolled back to floatingA (80, 90, 300, 220).
+        configuredA.clear();
+        toplevelConfiguredA.clear();
+        const auto supersedeB = connect(b, &Window::frameGeometryChanged, b, [b]() {
+            b->move(QPointF(540, 110));
+        }, Qt::SingleShotConnection);
+        QCOMPARE(controller->applyWorkspaceLayout(
+                     output, desktop,
+                     {{a->internalId(), RectF(10, 10, 420, 320)}, {b->internalId(), RectF(520, 90, 300, 220)}},
+                     false, token2),
+                 Result::Superseded);
+        disconnect(supersedeB);
+
+        // Client ACKs A's rollback configure and commits the rolled-back size (300x220).
+        if (!configuredA.isEmpty() || configuredA.wait(300)) {
+            toplevelA->xdgSurface()->ack_configure(configuredA.last().at(0).toUInt());
+            Test::render(surfaceA.get(), QSize(300, 220), Qt::blue);
+            QVERIFY(Test::waylandSync());
+        }
+        QCOMPARE(a->frameGeometry(), floatingA);
+        QCOMPARE(a->moveResizeGeometry(), floatingA);
+        writer->forgetWindow(a->internalId());
+    }
+
+    toplevelB.reset();
+    surfaceB.reset();
+    QVERIFY(Test::waitForWindowClosed(b));
+    toplevelA.reset();
+    surfaceA.reset();
+    QVERIFY(Test::waitForWindowClosed(a));
+}
+
+void TilesTest::layoutTransitionRestoreAndStackGuards()
+{
+    using Result = TransientTileController::Result;
+    auto *writer = workspace()->placementWriter();
+    auto *controller = workspace()->transientTileController();
+    QVERIFY(writer && controller);
+
+    QObject provider;
+    const QUuid token = writer->registerProvider(&provider);
+    QVERIFY(!token.isNull());
+
+    std::unique_ptr<KWayland::Client::Surface> masterSurf(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> masterTop(Test::createXdgToplevelSurface(masterSurf.get()));
+    masterTop->set_app_id(QStringLiteral("org.example.guards.master"));
+    QSignalSpy masterCfg(masterTop->xdgSurface(), &Test::XdgSurface::configureRequested);
+    QSignalSpy masterTopCfg(masterTop.get(), &Test::XdgToplevel::configureRequested);
+    Window *master = Test::renderAndWaitForShown(masterSurf.get(), QSize(300, 220), Qt::blue);
+    QVERIFY(master);
+    if (!masterCfg.isEmpty() || masterCfg.wait(200)) {
+        masterTop->xdgSurface()->ack_configure(masterCfg.last().at(0).toUInt());
+        Test::render(masterSurf.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+
+    std::unique_ptr<KWayland::Client::Surface> stackSurf(Test::createSurface());
+    std::unique_ptr<Test::XdgToplevel> stackTop(Test::createXdgToplevelSurface(stackSurf.get()));
+    stackTop->set_app_id(QStringLiteral("org.example.guards.stack"));
+    stackTop->set_min_size(200, 150);
+    QSignalSpy stackCfg(stackTop->xdgSurface(), &Test::XdgSurface::configureRequested);
+    Window *stack = Test::renderAndWaitForShown(stackSurf.get(), QSize(300, 220), Qt::red);
+    QVERIFY(stack);
+    if (!stackCfg.isEmpty() || stackCfg.wait(200)) {
+        stackTop->xdgSurface()->ack_configure(stackCfg.last().at(0).toUInt());
+        Test::render(stackSurf.get(), QSize(300, 220), Qt::red);
+        QVERIFY(Test::waylandSync());
+    }
+    // Opening stack sends a deactivation configure to master; acknowledge it so master is settled.
+    if (!masterCfg.isEmpty() || masterCfg.wait(200)) {
+        masterTop->xdgSurface()->ack_configure(masterCfg.last().at(0).toUInt());
+        Test::render(masterSurf.get(), QSize(300, 220), Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+
+    auto *desktop = VirtualDesktopManager::self()->currentDesktop(m_output);
+    const QString masterKey = TransientTileController::placementKey(master);
+    QVERIFY(writer->trackWindow(master->internalId(), masterKey));
+    QCOMPARE(writer->record(token, 1, {master->internalId(), QRectF(master->frameGeometry()), 1, TransientPlacementWriter::Origin::Manual}),
+             TransientPlacementWriter::Result::Accepted);
+    QCOMPARE(controller->createTree(m_tileManager, desktop, RectF(0, 0, 0.5, 1)), Result::Accepted);
+    const quint64 gen = controller->generation();
+    const auto snap = writer->snapshot();
+    masterCfg.clear();
+    masterTopCfg.clear();
+    QCOMPARE(controller->admit(gen, master, writer, token, masterKey, snap.providerRevision, snap.mapRevision), Result::Accepted);
+    QTRY_VERIFY(!masterCfg.isEmpty());
+    masterTop->xdgSurface()->ack_configure(masterCfg.last().at(0).toUInt());
+    const QSize masterTileSize = masterTopCfg.last().at(0).toSize();
+    masterCfg.clear();
+    masterTopCfg.clear();
+    Test::render(masterSurf.get(), masterTileSize, Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QVERIFY(controller->enableLayoutTransitions(gen, token));
+
+    // placeStackWindow rejects cell smaller than minSize (InvalidGeometry).
+    QCOMPARE(controller->placeStackWindow(gen, stack, RectF(700, 100, 1, 1), token), Result::InvalidGeometry);
+
+    // Valid stack placement succeeds.
+    QCOMPARE(controller->placeStackWindow(gen, stack, RectF(700, 100, 300, 220), token), Result::Accepted);
+
+    // restoreLayoutStackWindow rejects extreme dimensions and off-screen coordinates.
+    QVERIFY(!controller->restoreLayoutStackWindow(gen, stack, RectF(0, 0, 1e100, 1e100), token));
+    QVERIFY(!controller->restoreLayoutStackWindow(gen, stack, RectF(-50000, -50000, 400, 400), token));
+
+    // restoreLayoutStackWindow rejects minimized window.
+    stack->setMinimized(true);
+    QVERIFY(!controller->restoreLayoutStackWindow(gen, stack, RectF(100, 100, 300, 220), token));
+    stack->setMinimized(false);
+
+    // placeStackWindow rejects window with requested fullscreen before client ACKs.
+    stack->setFullScreen(true);
+    QVERIFY(stack->isRequestedFullScreen());
+    QCOMPARE(controller->placeStackWindow(gen, stack, RectF(700, 120, 300, 220), token), Result::Ineligible);
+    stack->setFullScreen(false);
+
+    // Drain any focus/activation configures sent to master while stack changed state.
+    QVERIFY(Test::waylandSync());
+    while (!masterCfg.isEmpty()) {
+        const quint32 serial = masterCfg.last().at(0).toUInt();
+        const QSize size = !masterTopCfg.isEmpty() && !masterTopCfg.last().at(0).toSize().isEmpty()
+            ? masterTopCfg.last().at(0).toSize()
+            : masterTileSize;
+        masterCfg.clear();
+        masterTopCfg.clear();
+        masterTop->xdgSurface()->ack_configure(serial);
+        Test::render(masterSurf.get(), size, Qt::blue);
+        QVERIFY(Test::waylandSync());
+    }
+
+    // restoreLayoutMasterWindow must refuse reentrant call while m_mutating == true.
+    bool reentrantAttempted = false;
+    bool reentrantAccepted = true;
+    const auto widthConn = connect(controller->tile(), &Tile::relativeGeometryChanged, controller, [&]() {
+        if (!reentrantAttempted) {
+            reentrantAttempted = true;
+            reentrantAccepted = controller->restoreLayoutMasterWindow(gen, master, token);
+        }
+    });
+    QCOMPARE(controller->setOwnedWidthForProvider(gen, master, 0.45, token).result, Result::Accepted);
+    disconnect(widthConn);
+    QVERIFY(reentrantAttempted);
+    QVERIFY(!reentrantAccepted);
+
+    QCOMPARE(controller->clearTree(gen), Result::Accepted);
+    writer->forgetWindow(master->internalId());
+    stackTop.reset();
+    stackSurf.reset();
+    QVERIFY(Test::waitForWindowClosed(stack));
+    masterTop.reset();
+    masterSurf.reset();
+    QVERIFY(Test::waitForWindowClosed(master));
 }
 
 }
