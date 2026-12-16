@@ -95,6 +95,7 @@ protected:
     quint64 configureCommitGeneration() const;
     bool configureCommitIsCurrent(quint64 generation) const;
     std::optional<quint64> settledConfigureStamp() const override;
+    bool canPlainCommitCompleteTransientRestoration() const override;
     void scheduleTransientRestoreConfigure(bool plainCommitCanComplete) override;
     std::shared_ptr<const XdgSurfaceContent> pendingContentState() const;
     // The committed frame as the requested geometry, once nothing is pending (6.8's rule) and only
@@ -259,6 +260,7 @@ protected:
     RectF transientTileFrame(const RectF &tile) const override;
     bool isTransientTileFrame(const RectF &frame, const RectF &tile) const override;
     RectF transientFloatingImage(const RectF &floating) const override;
+    bool canPlainCommitCompleteTransientRestoration() const override;
     bool supportsAssignmentGeometryRequest() const override;
 
 private:
@@ -348,6 +350,7 @@ private:
     AssignmentStepResult normalizeTransientRestore(AssignmentStepResult continuation, quint64 generation, quint64 sequence) override;
     bool isTransientRestoreFrameFeasible(const RectF &target) const;
     bool isTransientClientRestoreFrameFeasible(const RectF &target) const;
+    RectF transientTileFrame(const RectF &tile, bool useClientHints) const;
     // One axis of a transient tile's fit (transientTileFrame): the frame length inside the tile
     // length under the axis's borders, or none within the bounded search.
     KWIN_EXPORT static std::optional<qreal> fitLegacyTransientAxis(qreal tile, qreal leading, qreal trailing, qreal scale, qreal clientScale);

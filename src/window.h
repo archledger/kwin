@@ -2338,6 +2338,10 @@ private:
     // Changes each time the client's commit applies an acknowledged configure; 0 without one, and
     // none while an applied configure's content has not finished.
     virtual std::optional<quint64> settledConfigureStamp() const;
+    // Whether a plain commit without acknowledging the restoration's own configure can complete
+    // a published restoration right now (false while committed modes/decoration or older
+    // resize/mode/decoration configures remain pending).
+    virtual bool canPlainCommitCompleteTransientRestoration() const;
     // A published restoration's own configure, when no other will carry its origin and a plain
     // commit cannot be relied on to complete it. No callbacks.
     virtual void scheduleTransientRestoreConfigure(bool plainCommitCanComplete);
