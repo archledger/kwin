@@ -13,7 +13,9 @@
 #include "core/graphicsbuffer.h"
 #include "core/shmgraphicsbufferallocator.h"
 #include "cursor.h"
+#include "options.h"
 #include "pointer_input.h"
+#include "tiles/tilemanager.h"
 #include "virtualdesktops.h"
 #include "wayland/surface.h"
 #include "wayland_server.h"
@@ -21,7 +23,10 @@
 #include "x11eventfilter.h"
 #include "x11window.h"
 
+#include <KConfigGroup>
 #include <KWayland/Client/surface.h>
+#include <QMetaMethod>
+#include <QScopeGuard>
 #include <QSocketNotifier>
 #include <drm_fourcc.h>
 #include <linux/input-event-codes.h>
@@ -130,6 +135,9 @@ private Q_SLOTS:
     void testOverrideRedirectStackingBelow();
     void testRandrEmulation();
     void testRestoreFocusToDestroyedWindow();
+    void testDestroyDecorationNextStateChangedNoCrash();
+    void testCreateDecorationRecorderGenerationAndNullFailure();
+    void testReadPidSkipsZeroLengthClientId();
 };
 
 void X11WindowTest::initTestCase_data()
@@ -3855,6 +3863,154 @@ void X11WindowTest::testRestoreFocusToDestroyedWindow()
     QSignalSpy windowActivatedSpy(workspace(), &Workspace::windowActivated);
     QVERIFY(windowActivatedSpy.wait());
     QCOMPARE(workspace()->activeWindow(), firstWindow);
+}
+
+namespace KDecoration3
+{
+class DecorationState;
+}
+
+void X11WindowTest::testDestroyDecorationNextStateChangedNoCrash()
+{
+    Test::XcbConnectionPtr c = Test::createX11Connection();
+    QVERIFY(!xcb_connection_has_error(c.get()));
+    X11Window *window = createWindow(c.get(), Rect(100, 100, 300, 200));
+    QVERIFY(window);
+    QVERIFY(window->decoration());
+
+    QObject *oldDecoObj = reinterpret_cast<QObject *>(window->decoration());
+    const int signalIndex = oldDecoObj->metaObject()->indexOfSignal(
+        QMetaObject::normalizedSignature("nextStateChanged(std::shared_ptr<KDecoration3::DecorationState>)").constData());
+    QVERIFY(signalIndex >= 0);
+
+    bool emittedDuringTeardown = false;
+    QObject context;
+    connect(window, &Window::decorationChanged, &context, [&]() {
+        if (!emittedDuringTeardown && !window->decoration()) {
+            emittedDuringTeardown = true;
+            std::shared_ptr<KDecoration3::DecorationState> nullState;
+            void *args[] = {nullptr, &nullState};
+            QMetaObject::activate(oldDecoObj, signalIndex, args);
+        }
+    });
+
+    window->setDecorationPolicy(DecorationPolicy::None);
+    QVERIFY(emittedDuringTeardown);
+    QVERIFY(!window->decoration());
+}
+
+void X11WindowTest::testCreateDecorationRecorderGenerationAndNullFailure()
+{
+    const bool previousBorderless = options->borderlessMaximizedWindows();
+    const auto restoreOptions = qScopeGuard([previousBorderless]() {
+        options->setBorderlessMaximizedWindows(previousBorderless);
+    });
+    options->setBorderlessMaximizedWindows(true);
+
+    // Part A: bordersChanged emitted synchronously inside installDecoration()'s decorationChanged
+    // must hit recordBorderReaction (never escape to legacy checkWorkspacePosition).
+    {
+        Test::XcbConnectionPtr c = Test::createX11Connection();
+        QVERIFY(!xcb_connection_has_error(c.get()));
+        X11Window *window = createWindow(c.get(), Rect(100, 100, 300, 200));
+        QVERIFY(window);
+        QVERIFY(window->decoration());
+
+        window->maximize(MaximizeFull);
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+        QVERIFY(!window->decoration());
+
+        auto *tileManager = workspace()->tileManager(window->moveResizeOutput());
+        QVERIFY(tileManager);
+        auto *tile = tileManager->quickTile(QuickTileFlag::Left);
+        QVERIFY(tile);
+
+        bool emittedBorders = false;
+        bool escapedToLegacyGeometry = false;
+        QObject context;
+        connect(window, &Window::decorationChanged, &context, [&]() {
+            if (!emittedBorders && window->decoration()) {
+                emittedBorders = true;
+                const quint64 genBefore = window->geometryRequestGeneration();
+                QObject *decoObj = reinterpret_cast<QObject *>(window->decoration());
+                QVERIFY(QMetaObject::invokeMethod(decoObj, "bordersChanged", Qt::DirectConnection));
+                escapedToLegacyGeometry = window->geometryRequestGeneration() != genBefore;
+            }
+        });
+
+        // tile->manage(window) invokes X11Window::normalizeMaximizeForAssignment().
+        const bool managed = tile->manage(window);
+        QVERIFY(emittedBorders);
+        // The border reaction between Created and UpdateCheck is unsupported and supersedes
+        // cleanly without running legacy checkWorkspacePosition() inside decorationChanged.
+        QVERIFY(!escapedToLegacyGeometry);
+        QVERIFY(!managed);
+    }
+
+    // Part B: when createDecoration() returns nullptr during borderless-maximized restore,
+    // normalizeMaximizeForAssignment must not push a bogus Reaction::Created that forces supersession.
+    {
+        KConfigGroup decoGroup = kwinApp()->config()->group(QStringLiteral("org.kde.kdecoration2"));
+        const bool hadNoPlugin = decoGroup.hasKey(QStringLiteral("NoPlugin"));
+        const bool savedNoPlugin = decoGroup.readEntry(QStringLiteral("NoPlugin"), false);
+        const auto restoreDecoConfig = qScopeGuard([&]() {
+            if (hadNoPlugin) {
+                decoGroup.writeEntry(QStringLiteral("NoPlugin"), savedNoPlugin);
+            } else {
+                decoGroup.deleteEntry(QStringLiteral("NoPlugin"));
+            }
+            Q_EMIT workspace()->configChanged();
+        });
+
+        Test::XcbConnectionPtr c = Test::createX11Connection();
+        QVERIFY(!xcb_connection_has_error(c.get()));
+        X11Window *window = createWindow(c.get(), Rect(100, 100, 300, 200));
+        QVERIFY(window);
+        window->maximize(MaximizeFull);
+        QCOMPARE(window->maximizeMode(), MaximizeFull);
+        QVERIFY(!window->decoration());
+
+        // Disable the decoration plugin so createDecoration() returns nullptr.
+        decoGroup.writeEntry(QStringLiteral("NoPlugin"), true);
+        Q_EMIT workspace()->configChanged();
+        QVERIFY(!window->decoration());
+
+        auto *tileManager = workspace()->tileManager(window->moveResizeOutput());
+        QVERIFY(tileManager);
+        auto *tile = tileManager->quickTile(QuickTileFlag::Left);
+        QVERIFY(tile);
+
+        QVERIFY(tile->manage(window));
+        QCOMPARE(window->maximizeMode(), MaximizeRestore);
+        QCOMPARE(window->requestedTile(), tile);
+    }
+}
+
+void X11WindowTest::testReadPidSkipsZeroLengthClientId()
+{
+    // Build a synthetic xcb_res_query_client_ids_reply_t with two client-id entries:
+    // entry 0 has length == 0 (previously caused an infinite loop missing xcb_res_client_id_value_next),
+    // entry 1 carries LOCAL_CLIENT_PID == 4242.
+    struct SyntheticReply
+    {
+        xcb_res_query_client_ids_reply_t reply;
+        xcb_res_client_id_value_t emptyEntry;
+        xcb_res_client_id_value_t pidEntry;
+        uint32_t pidValue;
+    };
+    SyntheticReply buf{};
+    buf.reply.num_ids = 2;
+    buf.emptyEntry.spec.mask = XCB_RES_CLIENT_ID_MASK_CLIENT_XID;
+    buf.emptyEntry.length = 0;
+    buf.pidEntry.spec.mask = XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID;
+    buf.pidEntry.length = sizeof(uint32_t);
+    buf.pidValue = 4242;
+
+    QCOMPARE(X11Window::parseLocalClientPid(&buf.reply), std::optional<pid_t>(4242));
+
+    // Empty reply or reply with only zero-length entries terminates and returns std::nullopt.
+    buf.reply.num_ids = 1;
+    QCOMPARE(X11Window::parseLocalClientPid(&buf.reply), std::nullopt);
 }
 
 WAYLANDTEST_MAIN(X11WindowTest)
