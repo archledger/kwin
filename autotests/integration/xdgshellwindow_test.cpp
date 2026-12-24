@@ -8605,6 +8605,7 @@ void TestXdgShellWindow::testOwnedCommandIntentMatrix_data()
     QTest::newRow("manual-move-detaches-without-restore") << 5;
     QTest::newRow("quick-tile-precedes-no-stale-restore") << 6;
     QTest::newRow("constraint-change-wins-safe-release") << 7;
+    QTest::newRow("arrow-preserves-transient-placement") << 8;
 }
 
 void TestXdgShellWindow::testOwnedCommandIntentMatrix()
@@ -8672,6 +8673,13 @@ void TestXdgShellWindow::testOwnedCommandIntentMatrix()
             && window->ownedTransientPlacementGeneration() == generation && window->requestedTile() == controller->tile();
     };
 
+    if (scenario == 8) {
+        window->handleQuickTileShortcut(QuickTileFlag::Right);
+        QVERIFY(owned());
+        QCOMPARE(QRectF(window->moveResizeGeometry()), QRectF(settled));
+        QCOMPARE(QRectF(window->geometryRestore()), QRectF(original));
+        return;
+    }
     if (scenario == 0 || scenario == 2 || scenario == 4 || scenario == 7) {
         // The ordinary maximize command on the owned window: the managed rectangle keeps the
         // maximized axes' extents, the un-maximize returns to it, and the ownership stands.
