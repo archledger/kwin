@@ -4434,7 +4434,8 @@ void Window::handleQuickTileShortcut(QuickTileMode mode)
             case QuickTileMode(QuickTileFlag::Top):
             case QuickTileMode(QuickTileFlag::Right):
             case QuickTileMode(QuickTileFlag::Bottom):
-                combined = combineQuickTileMode(mode, oldMode);
+                // Leave a custom layout on the first arrow. Transient tiles also report Custom.
+                combined = qobject_cast<CustomTile *>(m_requestedTile.data()) ? QuickTileMode(QuickTileFlag::None) : combineQuickTileMode(mode, oldMode);
                 break;
             default:
                 combined = mode;

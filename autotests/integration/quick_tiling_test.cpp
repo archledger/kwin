@@ -683,6 +683,7 @@ void QuickTilingTest::testX11QuickTilingAfterVertMaximize()
 void QuickTilingTest::testShortcut_data()
 {
     const auto N = QuickTileMode(QuickTileFlag::None);
+    const auto C = QuickTileMode(QuickTileFlag::Custom);
     const auto L = QuickTileMode(QuickTileFlag::Left);
     const auto R = QuickTileMode(QuickTileFlag::Right);
     const auto T = QuickTileMode(QuickTileFlag::Top);
@@ -706,6 +707,7 @@ void QuickTilingTest::testShortcut_data()
         {TR, T, TR, TR, R, TL, TR, BL, BR},
         {BL, BL, B, L, BL, TL, TR, BL, BR},
         {BR, B, BR, R, BR, TL, TR, BL, BR},
+        {C, N, N, N, N, TL, TR, BL, BR},
     };
 
     const QHash<QuickTileMode, RectF> geometries = {
@@ -733,6 +735,7 @@ void QuickTilingTest::testShortcut_data()
 
     const QHash<QuickTileMode, QString> names = {
         {N, QStringLiteral("None")},
+        {C, QStringLiteral("Custom")},
         {L, QStringLiteral("Left")},
         {R, QStringLiteral("Right")},
         {T, QStringLiteral("Top")},
