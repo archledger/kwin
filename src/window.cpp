@@ -6369,15 +6369,17 @@ void Window::checkWorkspacePosition(RectF oldGeometry, LogicalOutput *oldOutput)
         }
         setGeometryRestore(moveToArea(m_maximizeGeometryRestore, decision.oldScreenArea, decision.screenArea));
         break;
-    case WorkspacePositionDecision::Kind::Geometry:
-        // Rearrangement can translate a stack cell, but it does not make it user geometry.
-        // Carry that origin through to the placement tracker's new output-layout snapshot.
-        if (workspace()->inRearrange() && hasAutomaticStackPlacement()) {
+    case WorkspacePositionDecision::Kind::Geometry: {
+        // Rearranging either kind of automatic cell must not save it as a floating
+        // placement. Use the stack marker without renewing the provider's authority.
+        const auto *controller = workspace()->transientTileController();
+        if (workspace()->inRearrange() && (hasAutomaticStackPlacement() || (controller && controller->hasAutomaticWorkspaceLayout(this)))) {
             performMoveResize(decision.geometry, MoveResizeMode::MoveResize, GeometryRequestOrigin::Kind::StackPlacement);
         } else {
             moveResize(decision.geometry);
         }
         break;
+    }
     }
     // A released record's floating frame follows the window's screen as the restore fields
     // above do, and as it does on a transfer (sendToOutput): an output that was removed or

@@ -682,6 +682,7 @@ void TestPlacement::testPlacementTrackerIgnoresAutomaticWorkspaceLayout()
 
     // Switching output configuration (disable output 1, then re-enable it) must restore the user's
     // saved floating geometry, not the automatic workspace-layout cell.
+    configured.clear();
     {
         OutputConfiguration config;
         config.changeSet(backendOutputs[1])->enabled = false;
@@ -692,6 +693,18 @@ void TestPlacement::testPlacementTrackerIgnoresAutomaticWorkspaceLayout()
         config.changeSet(backendOutputs[1])->enabled = true;
         QVERIFY(workspace()->applyOutputConfiguration(config));
     }
+    QCOMPARE(window->moveResizeGeometry(), floating);
+    QTRY_VERIFY(!configured.isEmpty());
+    shellSurface->xdgSurface()->ack_configure(configured.last().at(0).toUInt());
+    Test::render(surface.get(), floating.size().toSize(), Qt::blue);
+    QVERIFY(Test::waylandSync());
+    QCOMPARE(window->frameGeometry(), floating);
+
+    // The first visit to the single-output layout only saw an automatic cell.
+    // Returning while floating must not bring that cell back.
+    OutputConfiguration disable;
+    disable.changeSet(backendOutputs[1])->enabled = false;
+    QVERIFY(workspace()->applyOutputConfiguration(disable));
     QCOMPARE(window->moveResizeGeometry(), floating);
 
     shellSurface.reset();
