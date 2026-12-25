@@ -2745,6 +2745,10 @@ void XdgToplevelWindow::processDecorationState(std::shared_ptr<KDecoration3::Dec
     if (delta.isNull()) {
         return;
     }
+    // A workspace cell fixes the outer frame. Let the configured client size absorb the border change.
+    if (const auto controller = workspace()->transientTileController(); controller && controller->hasAutomaticWorkspaceLayout(this)) {
+        return;
+    }
     RectF geometry = moveResizeGeometry();
     geometry.setSize(geometry.size() + QSizeF(delta.left() + delta.right(), delta.top() + delta.bottom()));
     // Scale-dependent borders must not move the center across an output boundary and
