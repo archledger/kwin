@@ -3083,6 +3083,7 @@ void X11WindowTest::testStackTopIfFromApplication()
                                                      .decorations = 0,
                                                  });
     });
+    QVERIFY(window1);
     X11Window *window2 = createWindow(c.get(), Rect(200, 0, 100, 100), [&](xcb_window_t windowId) {
         xcb_window_t leaderId = window1->window();
         xcb_change_property(c.get(), XCB_PROP_MODE_REPLACE, windowId, atoms->wm_client_leader, XCB_ATOM_WINDOW, 32, 1, &leaderId);
@@ -3092,6 +3093,11 @@ void X11WindowTest::testStackTopIfFromApplication()
                                                      .decorations = 0,
                                                  });
     });
+    QVERIFY(window2);
+
+    // A tie permits a full raise. Give window3 a later timestamp than the
+    // shared user time of window1 and window2 to test raising within their group.
+    QTRY_VERIFY(NET::timestampCompare(kwinApp()->x11Time(), window1->userTime()) > 0);
     X11Window *window3 = createWindow(c.get(), Rect(300, 0, 100, 100), [&](xcb_window_t windowId) {
         xcb_icccm_set_wm_class(c.get(), windowId, 7, "bar\0bar");
         Test::applyMotifHints(c.get(), windowId, Test::MotifHints{
@@ -3099,6 +3105,8 @@ void X11WindowTest::testStackTopIfFromApplication()
                                                      .decorations = 0,
                                                  });
     });
+    QVERIFY(window3);
+    QVERIFY(NET::timestampCompare(window3->userTime(), window1->userTime()) > 0);
 
     // Restack window1 above window2, no change will occur because there's no overlap.
     root.restackRequest(window1->window(), NET::FromApplication, window2->window(), XCB_STACK_MODE_TOP_IF, XCB_CURRENT_TIME);
