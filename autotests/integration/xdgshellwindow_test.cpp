@@ -2541,20 +2541,24 @@ void TestXdgShellWindow::testDecorationBorderManagedFrame_data()
 {
     QTest::addColumn<int>("mode");
     QTest::addColumn<int>("phase");
+    QTest::addColumn<bool>("workspaceLayout");
     for (const auto &[mode, state] : {std::pair{MaximizeRestore, "tiled"}, std::pair{MaximizeHorizontal, "maximized-horizontal"},
                                       std::pair{MaximizeVertical, "maximized-vertical"}, std::pair{MaximizeFull, "maximized-full"}}) {
         const std::array<QByteArray, 3> phases = {"requested", "committed", "restore-pending"};
         for (int phase = 0; phase < 3; ++phase) {
             const QByteArray name = QByteArray(state) + '-' + phases[phase];
-            QTest::newRow(name.constData()) << int(mode) << phase;
+            QTest::newRow(name.constData()) << int(mode) << phase << false;
         }
     }
+    QTest::newRow("workspace-requested") << int(MaximizeRestore) << 0 << true;
+    QTest::newRow("workspace-committed") << int(MaximizeRestore) << 1 << true;
 }
 
 void TestXdgShellWindow::testDecorationBorderManagedFrame()
 {
     QFETCH(int, mode);
     QFETCH(int, phase);
+    QFETCH(bool, workspaceLayout);
     std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
     std::unique_ptr<Test::XdgToplevel> shell(Test::createXdgToplevelSurface(surface.get(), Test::CreationSetup::CreateOnly));
     std::unique_ptr<Test::XdgToplevelDecorationV1> decoration(Test::createXdgToplevelDecorationV1(shell.get()));
@@ -2574,8 +2578,16 @@ void TestXdgShellWindow::testDecorationBorderManagedFrame()
     QVERIFY(Test::waylandSync());
     configure.clear();
 
-    // mode 0 exercises tiling; the other modes cover partial and full maximization.
-    if (mode == int(MaximizeRestore)) {
+    QObject provider;
+    if (workspaceLayout) {
+        const auto token = workspace()->placementWriter()->registerProvider(&provider);
+        QVERIFY(!token.isNull());
+        auto *output = window->output();
+        auto *desktop = VirtualDesktopManager::self()->currentDesktop(output);
+        QCOMPARE(workspace()->transientTileController()->applyWorkspaceLayout(
+                     output, desktop, {{window->internalId(), RectF(10, 10, 500, 400)}}, false, token),
+                 TransientTileController::Result::Accepted);
+    } else if (mode == int(MaximizeRestore)) {
         window->setQuickTileModeAtCurrentPosition(QuickTileFlag::Left);
     } else {
         window->maximize(MaximizeMode(mode));
